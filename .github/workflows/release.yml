@@ -63,6 +63,11 @@ jobs:
       - name: Build binaries
         run: bun run build:binaries
 
+      # CI runs every platform's executable; this is a last check on the
+      # exact files about to be published.
+      - name: Smoke test
+        run: bun scripts/smoke-binary.ts dist/bun-linux-x64/filenet
+
       - name: Commit, tag, and push
         run: |
           git config user.name "github-actions[bot]"

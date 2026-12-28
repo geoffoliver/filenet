@@ -9,3 +9,4 @@ data/
 .husky/
 *.yml
 *.yaml
+*.generated.ts

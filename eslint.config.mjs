@@ -15,6 +15,7 @@ const eslintConfig = defineConfig([
     'next-env.d.ts',
     // Compiled/generated output
     'dist/**',
+    '**/*.generated.ts',
     'electron/main.js',
     // Example files not part of the app
     'examples/**',

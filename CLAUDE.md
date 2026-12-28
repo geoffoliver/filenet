@@ -85,6 +85,15 @@ The application will let users write scripts that can run after a download has c
 - Framework: NextJS 16
 - Styling: Tailwind v4
 - Database: Drizzle ORM/SQLite
+- File watching: `@parcel/watcher-*` native packages, required directly (`server/native-watcher.ts`)
+
+## Standalone executables
+
+- `scripts/build-binaries.sh [target...]` builds one self-contained file per platform; `scripts/smoke-binary.ts <binary>` checks one works alone. CI does this on all five platforms.
+- UI files and migrations are embedded through `server/binary-entry.generated.ts` (generated, gitignored) and `server/embedded-assets.ts`. Don't assume anything exists on disk next to the executable.
+- New `new Worker(...)` scripts must be added as entry points in `build-binaries.sh` and resolved with `resolveWorkerPath`. Bun embeds them as `<name>.js` relative to the entry points' common folder.
+- The updater's file swap runs in the _new_ version's process, so new releases can change the install layout. Archive names can't change: installed versions look for `filenet-bun-<platform>.zip`.
+- Don't use Bun's recursive `fs.watch`: it dropped most events in a burst of 5,000 new files (Bun 1.3.14, macOS).
 
 # Coding Rules
 

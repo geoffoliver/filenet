@@ -18,6 +18,7 @@ import { getOrCreateSettings, parseSharedFolders } from './config';
 import { isCompiledBinary, resolveAssetPath } from './runtime-paths';
 import { scanAndIndex, startPeriodicRescan, stopScanWorker } from './indexer';
 import { createUiServer } from './ui-server';
+import { embeddedAssetsUnder } from './embedded-assets';
 import { getOrCreateIdentity } from './identity';
 import { openBrowser } from './browser-opener';
 import { pauseAllActiveDownloads } from './download-manager';
@@ -94,6 +95,7 @@ if (P2P_PORT === UI_PORT)
   );
 
 console.log(`Node ID:  ${identity.nodeId}`);
+console.log(`Data:     ${db.$client.filename}`);
 console.log(`P2P port: ${P2P_PORT}`);
 console.log(`UI port:  ${UI_PORT}`);
 console.log(`UI:       http://localhost:${UI_PORT}`);
@@ -164,10 +166,11 @@ Bun.serve({
     updater: updateManager,
     watcher: fileWatcher,
     outDir: resolveAssetPath('out', import.meta.dir),
+    embeddedUi: embeddedAssetsUnder('out/'),
   }),
 });
 
-if (startupSettings.autoOpenBrowser) {
+if (startupSettings.autoOpenBrowser && process.env.OPEN_BROWSER !== '0') {
   openBrowser(`http://localhost:${UI_PORT}`);
 }
 

@@ -128,11 +128,6 @@
               extracted Filenet, copy and paste this and hit enter:
             </p>
             <pre><code>xattr -d com.apple.quarantine ./filenet</code></pre>
-            <p>
-              If you extracted the zip by double-clicking it in Finder (instead of a zip tool), use
-              this instead — Finder tags every file individually:
-            </p>
-            <pre><code>xattr -dr com.apple.quarantine ./filenet-bun-darwin-arm64/</code></pre>
           </div>
           <div class="callout-os">
             <strong>Windows</strong>
@@ -141,7 +136,7 @@
               <strong>More info</strong>, then <strong>Run anyway</strong> — or clear the flag ahead
               of time by opening PowerShell in that folder and pasting this in:
             </p>
-            <pre><code>Get-ChildItem -Path .\filenet-bun-windows-x64 -Recurse | Unblock-File</code></pre>
+            <pre><code>Unblock-File .\filenet.exe</code></pre>
           </div>
           <div class="callout-os">
             <strong>Linux</strong>
@@ -151,9 +146,7 @@
         </div>
 
         <h2 id="running">Running it</h2>
-        <p>
-          Open the folder you extracted — everything inside it needs to stay together in one place.
-        </p>
+        <p>Filenet is a single file. Keep it wherever you like.</p>
         <ol>
           <li>
             Double-click <code>filenet.exe</code> (Windows) — or open Terminal in that folder and
@@ -183,16 +176,24 @@
           <a href="https://github.com/geoffoliver/filenet/releases">Releases</a> page
           (<code>linux-x64</code>, <code>linux-arm64</code>, <code>darwin-x64</code>,
           <code>darwin-arm64</code>, <code>windows-x64</code>) — that's what the buttons above link
-          to. Inside, you'll find <code>filenet</code> (the executable), an <code>out/</code> folder
-          (the UI), a <code>drizzle/migrations/</code> folder, and a <code>server/</code> folder
-          (the background scan, file-watcher, and hashing workers). Keep these four together.
+          to. Inside is one file, <code>filenet</code> (<code>filenet.exe</code> on Windows), with
+          everything it needs built in.
+        </p>
+        <p>
+          Your settings, identity, chats, and file index are stored in
+          <code>~/Library/Application Support/Filenet</code> on macOS,
+          <code>%LOCALAPPDATA%\Filenet</code> on Windows, and <code>~/.local/share/filenet</code> on
+          Linux. Versions up to 0.2.10 used a <code>data/</code> folder wherever the app was
+          launched from; newer versions copy the most recently used one over the first time they
+          run, and leave the original alone.
         </p>
         <p>
           Configuration is via environment variables: <code>PORT</code> (UI + management API,
           default <code>3000</code>), <code>P2P_PORT</code> (default: the listening port configured
-          in Settings), <code>DATABASE_URL</code> (default: <code>./data/filenet.db</code>, relative
-          to wherever you run the executable from), <code>SCAN_LOG</code> (default unset; set to
-          <code>1</code> to log background scan progress to the console).
+          in Settings), <code>DATABASE_URL</code> (path to the database file, if you want it
+          somewhere else), <code>OPEN_BROWSER</code> (set to <code>0</code> to not open a browser at
+          startup), <code>SCAN_LOG</code> (default unset; set to <code>1</code> to log background
+          scan progress to the console).
         </p>
         <p>
           Filenet checks for new releases automatically (interval configurable in Settings, default
@@ -203,14 +204,10 @@
           <code>geoffoliver/filenet</code>).
         </p>
         <p>
-          If the app doesn't come back up after clicking <strong>Restart to update</strong>, the
-          swap is crash-safe: the previous version is left behind as <code>.old</code> siblings in
-          the install directory rather than being deleted outright. Look for
-          <code>filenet.old</code> (<code>filenet.exe.old</code> on Windows), <code>out.old</code>,
-          <code>drizzle/migrations.old</code>, <code>server/scan-worker.js.old</code>,
-          <code>server/watcher-worker.js.old</code>, and <code>server/hash-worker.js.old</code> next
-          to their non-<code>.old</code> counterparts, and rename each one back over the original to
-          restore the last working version.
+          If the app doesn't come back up after clicking <strong>Restart to update</strong>, look
+          for <code>filenet.old</code> (<code>filenet.exe.old</code> on Windows) next to the
+          executable. It's the previous version, kept when an update couldn't be completed; rename
+          it back to <code>filenet</code> to restore it.
         </p>
 
         <h3 id="listeners">Ports &amp; listeners</h3>

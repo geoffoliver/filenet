@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **The standalone app is now one file per platform** — the UI, database migrations, background workers, and file watcher are all inside the executable, so there are no more `out/`, `drizzle/`, and `server/` folders to keep next to it. Updating from an older version removes them.
+- **Data lives in the platform's standard folder** — `~/Library/Application Support/Filenet`, `%LOCALAPPDATA%\Filenet`, or `~/.local/share/filenet`. It used to be a `data/` folder wherever the app was launched from, so double-clicking it and running it from a terminal could show two different setups. The first launch copies over the most recently used existing database and leaves the original alone.
+- **File watching scales to very large libraries** — chokidar, which sets up watches one path at a time, is replaced by a single operating-system subscription per shared folder (`@parcel/watcher`). On a 35,000-file drive, chokidar wasn't ready after two minutes; this is ready immediately.
+- CI now runs every platform's executable on that platform.
+
+### Added
+
+- `OPEN_BROWSER=0` stops the app from opening a browser at startup.
+
+### Fixed
+
+- **Unplugging a drive with the watcher on could remove its files from the index** — they're now kept, and the folder is rescanned when the drive returns.
+
 ### Security
 
 - **Handshake was open to man-in-the-middle attacks** — each side signed only the two nonces, not the ephemeral X25519 keys, so an attacker on the network path could substitute their own keys, pass both signature checks, and read or alter all traffic. Both sides now sign the whole exchange (identities, ephemeral keys, nonces, and the signer's role). **Breaking:** this version can't connect to peers running 0.2.10 or earlier; everyone needs to update.

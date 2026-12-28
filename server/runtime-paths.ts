@@ -1,35 +1,20 @@
-import { dirname, join } from 'node:path';
-import { existsSync } from 'node:fs';
+import { existsSync, statSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
 
 /**
- * Resolves the on-disk location of an asset (Drizzle migrations, the
- * exported static UI, etc.) that lives at the repo root.
- *
- * Two shapes are supported:
- * - Running from source (`bun server/index.ts`, e.g. in dev): the asset
- *   sits at `<repo root>/<repoRootRelativePath>`, found relative to the
- *   calling module's directory.
- * - Running as a `bun build --compile` executable: `import.meta.dir`
- *   resolves to a synthetic path inside the binary, not a real directory,
- *   so the source-relative candidate won't exist. In that case the asset
- *   ships in a folder next to the compiled executable instead.
+ * Resolves an asset at the repo root (migrations, the exported UI) relative
+ * to the calling module. Only meaningful when running from source; compiled
+ * executables carry these files inside them (see embedded-assets.ts).
  */
-export function resolveAssetPath(
-  repoRootRelativePath: string,
-  callerDir: string,
-  execPath: string = process.execPath,
-): string {
-  const sourceCandidate = join(callerDir, '..', repoRootRelativePath);
-  if (existsSync(sourceCandidate)) return sourceCandidate;
-  return join(dirname(execPath), repoRootRelativePath);
+export function resolveAssetPath(repoRootRelativePath: string, callerDir: string): string {
+  return join(callerDir, '..', repoRootRelativePath);
 }
 
 /**
  * True when running as a `bun build --compile` executable rather than from
- * source. `package.json` sits at the repo root in every source-mode shape
- * (e.g. dev) and is deliberately never packaged into a compiled binary's
- * dist directory by scripts/build-binaries.sh, so its absence is a
- * reliable signal.
+ * source. There, `import.meta.dir` is a synthetic path inside the binary, so
+ * the repo's package.json is never found next to it.
  */
 export function isCompiledBinary(callerDir: string): boolean {
   return !existsSync(join(callerDir, '..', 'package.json'));
@@ -37,28 +22,83 @@ export function isCompiledBinary(callerDir: string): boolean {
 
 /**
  * Resolves the file handed to `new Worker(...)` for one of this app's
- * background worker scripts (server/scan-worker.ts, server/watcher-worker.ts).
+ * background workers.
  *
- * Unlike resolveAssetPath, the two shapes need different filenames, not
- * just different directories:
- * - Running from source: `server/<name>.ts` next to this module runs
- *   directly, importing indexer/db/schema/etc. as regular TS modules
- *   backed by a real node_modules.
- * - Running as a `bun build --compile` executable: `new Worker` can't load
- *   a bundled entry point by its virtual bunfs path (verified empirically
- *   against Bun 1.3.14 — a second `--compile` entry point silently fails
- *   to resolve at runtime), and there's no node_modules on an end user's
- *   machine for an unbundled .ts file to import from. scripts/build-binaries.sh
- *   instead pre-bundles each worker into a dependency-free
- *   server/<name>.js shipped next to the executable, which this resolves
- *   to as the fallback.
+ * - From source: `server/<name>.ts`, next to this module.
+ * - Compiled: each worker is an extra entry point embedded in the executable
+ *   (see scripts/build-binaries.sh). Bun names it after its *output* —
+ *   `.js`, not `.ts` — relative to the entry points' common folder, which is
+ *   `server/`, so it sits directly beside the caller. Asking for `.ts` or
+ *   `server/<name>.js` fails with ModuleNotFound.
  */
-export function resolveWorkerPath(
-  name: string,
-  callerDir: string,
-  execPath: string = process.execPath,
+export function resolveWorkerPath(name: string, callerDir: string): string {
+  const source = join(callerDir, `${name}.ts`);
+  if (existsSync(source)) return source;
+  return join(callerDir, `${name}.js`);
+}
+
+export interface DatabasePathContext {
+  compiled: boolean;
+  cwd: string;
+  /** Folder containing the executable. */
+  installDir: string;
+  platform?: NodeJS.Platform;
+  env?: Record<string, string | undefined>;
+  home?: string;
+}
+
+function userDataDir(
+  platform: NodeJS.Platform,
+  env: Record<string, string | undefined>,
+  home: string,
 ): string {
-  const sourceCandidate = join(callerDir, `${name}.ts`);
-  if (existsSync(sourceCandidate)) return sourceCandidate;
-  return join(dirname(execPath), 'server', `${name}.js`);
+  if (platform === 'darwin') return join(home, 'Library', 'Application Support', 'Filenet');
+  if (platform === 'win32') {
+    return join(env.LOCALAPPDATA || join(home, 'AppData', 'Local'), 'Filenet');
+  }
+  return join(env.XDG_DATA_HOME || join(home, '.local', 'share'), 'filenet');
+}
+
+// When a database was last written. Recent writes may still be in the
+// write-ahead log, with the main file untouched. Null if there isn't one.
+function lastWritten(dbPath: string): number | null {
+  const main = statSync(dbPath, { throwIfNoEntry: false });
+  if (!main) return null;
+  const wal = statSync(`${dbPath}-wal`, { throwIfNoEntry: false });
+  return Math.max(main.mtimeMs, wal?.mtimeMs ?? 0);
+}
+
+export interface DatabaseLocation {
+  path: string;
+  /** A database from an older version that should be copied to `path` first. */
+  importFrom: string | null;
+}
+
+/**
+ * Where the database lives when DATABASE_URL isn't set: the platform's
+ * standard per-user data folder.
+ *
+ * Up to 0.2.10 it was `data/` in whatever folder the app was launched from,
+ * so double-clicking it (which starts in the home folder) and running it
+ * from a terminal silently used two different databases. The first launch
+ * without a per-user database brings over the most recently used of those,
+ * looking in all the usual places however the app was launched.
+ */
+export function defaultDatabaseLocation(context: DatabasePathContext): DatabaseLocation {
+  const { compiled, cwd, installDir } = context;
+  const { platform = process.platform, env = process.env, home = homedir() } = context;
+  if (!compiled) return { path: join(cwd, 'data', 'filenet.db'), importFrom: null };
+
+  const path = join(userDataDir(platform, env, home), 'filenet.db');
+  if (existsSync(path)) return { path, importFrom: null };
+
+  let newest: { path: string; written: number } | null = null;
+  for (const folder of [installDir, home, cwd]) {
+    const candidate = join(folder, 'data', 'filenet.db');
+    const written = lastWritten(candidate);
+    if (written !== null && (!newest || written > newest.written)) {
+      newest = { path: candidate, written };
+    }
+  }
+  return { path, importFrom: newest?.path ?? null };
 }

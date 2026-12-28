@@ -5,6 +5,8 @@ import { type ManagementDeps, createManagementFetch } from './management';
 
 export type UiServerDeps = ManagementDeps & {
   outDir: string;
+  // The UI files inside a compiled executable; used instead of outDir.
+  embeddedUi?: ReadonlyMap<string, string>;
   devOrigin?: string;
   isDev?: boolean;
 };
@@ -12,10 +14,15 @@ export type UiServerDeps = ManagementDeps & {
 export function createUiServer(deps: UiServerDeps): (req: Request) => Promise<Response> {
   const {
     outDir,
+    embeddedUi,
     devOrigin = 'http://localhost:3001',
     isDev = process.env.NODE_ENV !== 'production',
     ...managementDeps
   } = deps;
+  const resolveFile = (pathname: string) =>
+    embeddedUi?.size
+      ? resolveEmbeddedFile(embeddedUi, pathname)
+      : resolveStaticFile(outDir, pathname);
   const managementFetch = createManagementFetch(managementDeps);
 
   return async function fetch(req: Request): Promise<Response> {
@@ -32,10 +39,10 @@ export function createUiServer(deps: UiServerDeps): (req: Request) => Promise<Re
       return new Response(res.body, { status: res.status, headers });
     }
 
-    const filePath = resolveStaticFile(outDir, url.pathname);
+    const filePath = resolveFile(url.pathname);
     if (filePath) return new Response(Bun.file(filePath));
 
-    const notFoundPath = resolveStaticFile(outDir, '/404');
+    const notFoundPath = resolveFile('/404');
     return new Response(notFoundPath ? Bun.file(notFoundPath) : '404 Not Found', { status: 404 });
   };
 }
@@ -46,6 +53,14 @@ function corsHeaders(origin: string): Record<string, string> {
     'Access-Control-Allow-Methods': 'GET, POST, PUT, PATCH, DELETE, OPTIONS',
     'Access-Control-Allow-Headers': 'Content-Type',
   };
+}
+
+export function resolveEmbeddedFile(
+  files: ReadonlyMap<string, string>,
+  pathname: string,
+): string | null {
+  const name = pathname === '/' ? 'index.html' : pathname.replace(/^\//, '');
+  return files.get(name) ?? files.get(`${name}.html`) ?? files.get(`${name}/index.html`) ?? null;
 }
 
 export function resolveStaticFile(outDir: string, pathname: string): string | null {

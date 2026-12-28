@@ -1,6 +1,6 @@
 # Single-file Binary and Native Watcher Implementation Plan
 
-> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:executing-plans. Steps use checkbox (`- [ ]`) syntax for tracking.
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:executing-plans. Steps use checkbox (`- [x]`) syntax for tracking.
 
 **Goal:** One executable per platform, with file watching that handles very large libraries.
 
@@ -30,8 +30,8 @@
 
 **Produces:** `subscribe(dir, onEvents): Promise<() => Promise<void>>`; `startFileWatcher(dbPath, folders, options?, onRescanNeeded?)`; `removeIndexedTree(db, path)`.
 
-- [ ] Tests: folder moved in, folder deleted, 500-file burst, growing file, symlinked root, root vanishes then returns, subscription error re-subscribes and requests a rescan
-- [ ] Implement; watcher and indexer suites pass; commit
+- [x] Tests: folder moved in, folder deleted, 500-file burst, growing file, symlinked root, root vanishes then returns, subscription error re-subscribes and requests a rescan
+- [x] Implement; watcher and indexer suites pass; commit
 
 ### Task 2: Embedded assets and data location
 
@@ -39,20 +39,20 @@
 
 **Produces:** `setEmbeddedAssets(map)`, `embeddedAssetsUnder(prefix)`, `resolveEmbeddedFile(files, pathname)`, `defaultDatabasePath(opts)`.
 
-- [ ] Tests: route resolution, embedded migrations apply, each data-location rule in order
-- [ ] Implement; suites pass; commit
+- [x] Tests: route resolution, embedded migrations apply, each data-location rule in order
+- [x] Implement; suites pass; commit
 
 ### Task 3: Updater swap
 
 **Files:** modify `server/updater.ts`; test `server/__tests__/updater.test.ts`.
 
-- [ ] Tests: binary-only staging succeeds; old packaged files are removed; `data/` and unknown files in `server/` survive
-- [ ] Implement; suite passes; commit
+- [x] Tests: binary-only staging succeeds; old packaged files are removed; `data/` and unknown files in `server/` survive
+- [x] Implement; suite passes; commit
 
 ### Task 4: Build, smoke test, CI, docs
 
 **Files:** modify `scripts/build-binaries.sh`, `.github/workflows/{ci,release}.yml`, `README.md`, `site/docs.html`, `CHANGELOG.md`, `CLAUDE.md`, `TODO.md`; create `scripts/smoke-binary.ts`.
 
-- [ ] Smoke test runs the lone executable in an empty folder: UI loads, existing file indexed, new file picked up by the watcher, data in the per-user folder, nothing written beside the executable
-- [ ] Smoke test simulates updating a 0.2.10-layout install
-- [ ] CI builds once, then smokes on five runners; commit
+- [x] Smoke test runs the lone executable in an empty folder: UI loads, existing file indexed, new file picked up by the watcher, data in the per-user folder, nothing written beside the executable
+- [x] Smoke test simulates updating a 0.2.10-layout install
+- [x] CI builds once, then smokes on five runners; commit

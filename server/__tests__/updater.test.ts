@@ -1,17 +1,18 @@
 import * as fs from 'node:fs';
 
-import { afterEach, describe, expect, it, mock } from 'bun:test';
+import { afterEach, describe, expect, it, mock, spyOn } from 'bun:test';
+import { dirname, join } from 'node:path';
 import {
   existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  readdirSync,
   rmSync,
   statSync,
   writeFileSync,
 } from 'node:fs';
 import { createHash } from 'node:crypto';
-import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 
 import JSZip from 'jszip';
@@ -550,50 +551,54 @@ describe('applyUpdateSwap', () => {
     for (const d of tmpDirs.splice(0)) rmSync(d, { recursive: true, force: true });
   });
 
-  function makeInstall(dir: string, binaryContents: string) {
-    const binaryName = process.platform === 'win32' ? 'filenet.exe' : 'filenet';
-    writeFileSync(join(dir, binaryName), binaryContents);
-    mkdirSync(join(dir, 'out'), { recursive: true });
-    writeFileSync(join(dir, 'out', 'index.html'), 'old-ui');
-    mkdirSync(join(dir, 'drizzle', 'migrations'), { recursive: true });
-    writeFileSync(join(dir, 'drizzle', 'migrations', '0000_x.sql'), 'old-migration');
-  }
+  const binaryName = process.platform === 'win32' ? 'filenet.exe' : 'filenet';
 
-  function makeStaging(dir: string, binaryContents: string) {
-    const binaryName = process.platform === 'win32' ? 'filenet.exe' : 'filenet';
-    mkdirSync(dir, { recursive: true });
-    writeFileSync(join(dir, binaryName), binaryContents);
-    mkdirSync(join(dir, 'out'), { recursive: true });
-    writeFileSync(join(dir, 'out', 'index.html'), 'new-ui');
-    mkdirSync(join(dir, 'drizzle', 'migrations'), { recursive: true });
-    writeFileSync(join(dir, 'drizzle', 'migrations', '0001_y.sql'), 'new-migration');
-  }
-
-  it('replaces the binary, out/, and drizzle/migrations, and removes the staging dir', () => {
+  // An install as releases up to 0.2.10 laid it out, plus a user database.
+  function makeInstall(): { installDir: string; stagingDir: string } {
     const installDir = mkdtempSync(join(tmpdir(), 'filenet-install-'));
     tmpDirs.push(installDir);
-    const stagingDir = join(installDir, '.filenet-update', '0.2.0');
-    makeInstall(installDir, 'old-binary');
-    makeStaging(stagingDir, 'new-binary');
+    const files = {
+      [binaryName]: 'old-binary',
+      'out/index.html': 'old-ui',
+      'drizzle/migrations/0000_x.sql': 'old-migration',
+      'server/scan-worker.js': 'old-worker',
+      'server/watcher-worker.js': 'old-worker',
+      'server/hash-worker.js': 'old-worker',
+      'data/filenet.db': 'user-data',
+    };
+    for (const [name, contents] of Object.entries(files)) {
+      mkdirSync(dirname(join(installDir, name)), { recursive: true });
+      writeFileSync(join(installDir, name), contents);
+    }
+    const stagingDir = join(installDir, '.filenet-update', '0.3.0');
+    mkdirSync(stagingDir, { recursive: true });
+    writeFileSync(join(stagingDir, binaryName), 'new-binary');
+    return { installDir, stagingDir };
+  }
+
+  it('replaces the binary, clears out the old packaged files, and keeps user data', () => {
+    const { installDir, stagingDir } = makeInstall();
 
     applyUpdateSwap(stagingDir, installDir);
 
-    const binaryName = process.platform === 'win32' ? 'filenet.exe' : 'filenet';
     expect(readFileSync(join(installDir, binaryName), 'utf8')).toBe('new-binary');
-    expect(readFileSync(join(installDir, 'out', 'index.html'), 'utf8')).toBe('new-ui');
-    expect(existsSync(join(installDir, 'drizzle', 'migrations', '0001_y.sql'))).toBe(true);
+    expect(readFileSync(join(installDir, 'data', 'filenet.db'), 'utf8')).toBe('user-data');
+    expect(readdirSync(installDir).sort()).toEqual(['.filenet-update', 'data', binaryName].sort());
     expect(existsSync(stagingDir)).toBe(false);
-    expect(existsSync(`${join(installDir, binaryName)}.old`)).toBe(false);
   });
 
-  it('leaves the previous version usable if a prior failed swap left .old siblings', () => {
-    const installDir = mkdtempSync(join(tmpdir(), 'filenet-install-'));
-    tmpDirs.push(installDir);
-    const stagingDir = join(installDir, '.filenet-update', '0.2.0');
-    makeInstall(installDir, 'old-binary');
-    makeStaging(stagingDir, 'new-binary');
-    const binaryName = process.platform === 'win32' ? 'filenet.exe' : 'filenet';
-    writeFileSync(join(installDir, `${binaryName}.old`), 'leftover-from-a-previous-failed-swap');
+  it('leaves files it does not recognize in old packaged folders alone', () => {
+    const { installDir, stagingDir } = makeInstall();
+    writeFileSync(join(installDir, 'server', 'my-script.ts'), 'mine');
+
+    applyUpdateSwap(stagingDir, installDir);
+
+    expect(readdirSync(join(installDir, 'server'))).toEqual(['my-script.ts']);
+  });
+
+  it('replaces a .old binary left by a prior failed swap', () => {
+    const { installDir, stagingDir } = makeInstall();
+    writeFileSync(join(installDir, `${binaryName}.old`), 'leftover');
 
     applyUpdateSwap(stagingDir, installDir);
 
@@ -601,253 +606,81 @@ describe('applyUpdateSwap', () => {
     expect(existsSync(join(installDir, `${binaryName}.old`))).toBe(false);
   });
 
-  it("leaves the first entry's .old backup in place if a later entry's rename fails, and propagates the error", async () => {
-    const installDir = mkdtempSync(join(tmpdir(), 'filenet-install-'));
-    tmpDirs.push(installDir);
-    const stagingDir = join(installDir, '.filenet-update', '0.2.0');
-    const binaryName = process.platform === 'win32' ? 'filenet.exe' : 'filenet';
+  it('throws and leaves the install untouched when the staged binary is missing', () => {
+    const { installDir, stagingDir } = makeInstall();
+    rmSync(join(stagingDir, binaryName));
 
-    makeInstall(installDir, 'old-binary');
-    makeStaging(stagingDir, 'new-binary');
+    expect(() => applyUpdateSwap(stagingDir, installDir)).toThrow(/missing required entry/i);
 
-    // Portable failure injection (works identically on Linux CI and macOS):
-    // mock node:fs's renameSync so that the binary entry's two renames
-    // (live -> .old, then staged -> live) go through untouched — exactly
-    // mirroring the real crash-safety scenario where the first entry has
-    // already fully committed — and the very next renameSync call (the
-    // second entry's live -> .old rename, for `out`) throws. This leaves
-    // `out` completely untouched on disk (never renamed away), which is
-    // what lets us assert its original content survived.
+    expect(readFileSync(join(installDir, binaryName), 'utf8')).toBe('old-binary');
+    expect(existsSync(join(installDir, 'out', 'index.html'))).toBe(true);
+    expect(existsSync(join(installDir, `${binaryName}.old`))).toBe(false);
+  });
+
+  it('keeps the .old backup and the old packaged files if moving the new binary in fails', async () => {
+    const { installDir, stagingDir } = makeInstall();
     const realRenameSync = fs.renameSync;
-    let renameCallCount = 0;
+    let renames = 0;
     await mock.module('node:fs', () => ({
       ...fs,
       renameSync: (...args: Parameters<typeof fs.renameSync>) => {
-        renameCallCount += 1;
-        if (renameCallCount === 3) {
-          throw new Error('simulated rename failure for test');
-        }
+        renames += 1;
+        if (renames === 2) throw new Error('simulated rename failure');
         return realRenameSync(...args);
       },
     }));
-
-    let threwAsExpected = false;
-    let thrownError: unknown;
     try {
-      applyUpdateSwap(stagingDir, installDir);
-    } catch (err) {
-      threwAsExpected = true;
-      thrownError = err;
+      expect(() => applyUpdateSwap(stagingDir, installDir)).toThrow('simulated rename failure');
     } finally {
-      // Critical: undo the module mock immediately so it cannot leak into
-      // any other test in this file (or the wider suite) that touches
-      // node:fs — restore even if the assertions below throw.
       mock.restore();
     }
 
-    expect(threwAsExpected).toBe(true);
-    expect((thrownError as Error).message).toBe('simulated rename failure for test');
-
-    // Verify the binary was successfully swapped before the failure
-    expect(readFileSync(join(installDir, binaryName), 'utf8')).toBe('new-binary');
-    expect(existsSync(join(installDir, `${binaryName}.old`))).toBe(true);
     expect(readFileSync(join(installDir, `${binaryName}.old`), 'utf8')).toBe('old-binary');
-
-    // Verify out was NOT swapped (still has old content) because the rename failed before it was processed
-    expect(readFileSync(join(installDir, 'out', 'index.html'), 'utf8')).toBe('old-ui');
+    expect(existsSync(join(installDir, 'out', 'index.html'))).toBe(true);
   });
 
-  it('completes successfully even when removing the staging dir fails (Windows-safe cleanup)', async () => {
-    const installDir = mkdtempSync(join(tmpdir(), 'filenet-install-'));
-    tmpDirs.push(installDir);
-    const stagingDir = join(installDir, '.filenet-update', '0.2.0');
-    const binaryName = process.platform === 'win32' ? 'filenet.exe' : 'filenet';
-
-    makeInstall(installDir, 'old-binary');
-    makeStaging(stagingDir, 'new-binary');
-
-    // Portable failure injection matching the pattern used above: mock
-    // node:fs's rmSync so it throws specifically for the stagingDir path
-    // (simulating e.g. Windows refusing to delete a process's own cwd),
-    // while every other rmSync call (the .old backup cleanup) behaves
-    // normally.
-    const realRmSync = fs.rmSync;
-    await mock.module('node:fs', () => ({
-      ...fs,
-      rmSync: (path: fs.PathLike, options?: fs.RmOptions) => {
-        if (path === stagingDir) {
-          throw new Error('simulated EBUSY: directory is the current working directory');
-        }
-        return realRmSync(path, options);
-      },
-    }));
-
-    let threw = false;
-    try {
-      applyUpdateSwap(stagingDir, installDir);
-    } catch {
-      threw = true;
-    } finally {
-      mock.restore();
-    }
-
-    expect(threw).toBe(false);
-    expect(readFileSync(join(installDir, binaryName), 'utf8')).toBe('new-binary');
-    expect(readFileSync(join(installDir, 'out', 'index.html'), 'utf8')).toBe('new-ui');
-    expect(existsSync(join(installDir, 'drizzle', 'migrations', '0001_y.sql'))).toBe(true);
-    expect(existsSync(`${join(installDir, binaryName)}.old`)).toBe(false);
-  });
-
-  it('on win32, copies (not renames) the staged binary, since it may be the running --finish-update image, while directories still use renameSync', async () => {
-    // Force the win32 code path on this (non-Windows) dev machine, restoring
-    // the real value in `finally` no matter what.
-    const originalPlatform = process.platform;
-    Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });
-
-    const installDir = mkdtempSync(join(tmpdir(), 'filenet-install-'));
-    tmpDirs.push(installDir);
-    const stagingDir = join(installDir, '.filenet-update', '0.2.0');
-    const binaryName = 'filenet.exe'; // win32 binary name, matching the forced platform above
-
-    try {
-      makeInstall(installDir, 'old-binary');
-      makeStaging(stagingDir, 'new-binary');
-      const stagedBinaryPath = join(stagingDir, binaryName);
-      const stagedOutPath = join(stagingDir, 'out');
-
-      // Wrap renameSync and copyFileSync so we can record which one was
-      // used for which path, while delegating to the real implementations
-      // so the swap actually completes on disk — same established pattern
-      // as the node:fs mocks above.
-      const realRenameSync = fs.renameSync;
-      const realCopyFileSync = fs.copyFileSync;
-      const renameCalls: string[] = [];
-      const copyCalls: string[] = [];
+  it.each(['.filenet-update', 'out'])(
+    'still succeeds when %s cannot be deleted',
+    async (undeletable) => {
+      const { installDir, stagingDir } = makeInstall();
+      const realRmSync = fs.rmSync;
       await mock.module('node:fs', () => ({
         ...fs,
-        renameSync: (...args: Parameters<typeof fs.renameSync>) => {
-          renameCalls.push(String(args[0]));
-          return realRenameSync(...args);
-        },
-        copyFileSync: (...args: Parameters<typeof fs.copyFileSync>) => {
-          copyCalls.push(String(args[0]));
-          return realCopyFileSync(...args);
+        rmSync: (path: fs.PathLike, options?: fs.RmOptions) => {
+          if (String(path).startsWith(join(installDir, undeletable))) {
+            throw new Error('simulated EBUSY');
+          }
+          return realRmSync(path, options);
         },
       }));
-
+      const warnSpy = spyOn(console, 'warn').mockImplementation(() => {});
       try {
-        applyUpdateSwap(stagingDir, installDir);
+        expect(() => applyUpdateSwap(stagingDir, installDir)).not.toThrow();
       } finally {
+        warnSpy.mockRestore();
         mock.restore();
       }
-
-      // (a) the live binary ends up with the staged content
       expect(readFileSync(join(installDir, binaryName), 'utf8')).toBe('new-binary');
-      expect(readFileSync(join(installDir, 'out', 'index.html'), 'utf8')).toBe('new-ui');
+    },
+  );
 
-      // (b) copyFileSync was called for the binary's staged path
-      expect(copyCalls).toContain(stagedBinaryPath);
-
-      // (c) renameSync was NOT called for the binary's staged path (but
-      // directories, e.g. `out`, still use renameSync)
-      expect(renameCalls).not.toContain(stagedBinaryPath);
-      expect(renameCalls).toContain(stagedOutPath);
+  it('on win32, copies the staged binary, which may be the running process image', () => {
+    const { installDir, stagingDir } = makeInstall();
+    writeFileSync(join(installDir, 'filenet.exe'), 'old-binary');
+    writeFileSync(join(stagingDir, 'filenet.exe'), 'new-binary');
+    const originalPlatform = process.platform;
+    Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });
+    const renameSpy = spyOn(fs, 'renameSync');
+    try {
+      applyUpdateSwap(stagingDir, installDir);
+      expect(renameSpy.mock.calls.map(([from]) => from)).not.toContain(
+        join(stagingDir, 'filenet.exe'),
+      );
     } finally {
+      renameSpy.mockRestore();
       Object.defineProperty(process, 'platform', { value: originalPlatform, configurable: true });
     }
-  });
-
-  it('throws and leaves the live install completely untouched when the staged binary is missing', () => {
-    const installDir = mkdtempSync(join(tmpdir(), 'filenet-install-'));
-    tmpDirs.push(installDir);
-    const stagingDir = join(installDir, '.filenet-update', '0.2.0');
-    const binaryName = process.platform === 'win32' ? 'filenet.exe' : 'filenet';
-
-    makeInstall(installDir, 'old-binary');
-    makeStaging(stagingDir, 'new-binary');
-    // Simulate a mispackaged release: the staged binary is missing, even
-    // though `out` and `drizzle/migrations` are present.
-    rmSync(join(stagingDir, binaryName), { force: true });
-
-    expect(() => applyUpdateSwap(stagingDir, installDir)).toThrow(
-      /missing required entry.*filenet/i,
-    );
-
-    // The live install must be exactly as it was before the call: nothing
-    // renamed, no .old backups created for any entry (not even `out`, which
-    // WAS present in staging and would otherwise have been swapped first).
-    expect(readFileSync(join(installDir, binaryName), 'utf8')).toBe('old-binary');
-    expect(readFileSync(join(installDir, 'out', 'index.html'), 'utf8')).toBe('old-ui');
-    expect(readFileSync(join(installDir, 'drizzle', 'migrations', '0000_x.sql'), 'utf8')).toBe(
-      'old-migration',
-    );
-    expect(existsSync(`${join(installDir, binaryName)}.old`)).toBe(false);
-    expect(existsSync(`${join(installDir, 'out')}.old`)).toBe(false);
-    // Staging dir is untouched too — nothing was consumed from it.
-    expect(existsSync(join(stagingDir, 'out', 'index.html'))).toBe(true);
-  });
-
-  it('throws and leaves the live install completely untouched when the staged out/ directory is missing', () => {
-    const installDir = mkdtempSync(join(tmpdir(), 'filenet-install-'));
-    tmpDirs.push(installDir);
-    const stagingDir = join(installDir, '.filenet-update', '0.2.0');
-    const binaryName = process.platform === 'win32' ? 'filenet.exe' : 'filenet';
-
-    makeInstall(installDir, 'old-binary');
-    makeStaging(stagingDir, 'new-binary');
-    rmSync(join(stagingDir, 'out'), { recursive: true, force: true });
-
-    expect(() => applyUpdateSwap(stagingDir, installDir)).toThrow(/missing required entry.*out/i);
-
-    expect(readFileSync(join(installDir, binaryName), 'utf8')).toBe('old-binary');
-    expect(readFileSync(join(installDir, 'out', 'index.html'), 'utf8')).toBe('old-ui');
-    expect(existsSync(`${join(installDir, binaryName)}.old`)).toBe(false);
-  });
-
-  it("creates a nested entry's missing parent directory (e.g. installDir/drizzle) before swapping it in", () => {
-    const installDir = mkdtempSync(join(tmpdir(), 'filenet-install-'));
-    tmpDirs.push(installDir);
-    const stagingDir = join(installDir, '.filenet-update', '0.2.0');
-    const binaryName = process.platform === 'win32' ? 'filenet.exe' : 'filenet';
-
-    // Only the required top-level entries exist in the live install.
-    // Deliberately do NOT create installDir/drizzle at all (not even
-    // empty) — simulating a layout where that intermediate directory is
-    // absent, so the nested drizzle/migrations swap has no parent to land
-    // in.
-    writeFileSync(join(installDir, binaryName), 'old-binary');
-    mkdirSync(join(installDir, 'out'), { recursive: true });
-    writeFileSync(join(installDir, 'out', 'index.html'), 'old-ui');
-
-    makeStaging(stagingDir, 'new-binary'); // includes staged drizzle/migrations
-
-    expect(() => applyUpdateSwap(stagingDir, installDir)).not.toThrow();
-
-    expect(readFileSync(join(installDir, binaryName), 'utf8')).toBe('new-binary');
-    expect(readFileSync(join(installDir, 'out', 'index.html'), 'utf8')).toBe('new-ui');
-    expect(existsSync(join(installDir, 'drizzle', 'migrations', '0001_y.sql'))).toBe(true);
-  });
-
-  it('still swaps the required entries and leaves the live install alone for drizzle/migrations when it is legitimately absent from staging', () => {
-    const installDir = mkdtempSync(join(tmpdir(), 'filenet-install-'));
-    tmpDirs.push(installDir);
-    const stagingDir = join(installDir, '.filenet-update', '0.2.0');
-    const binaryName = process.platform === 'win32' ? 'filenet.exe' : 'filenet';
-
-    makeInstall(installDir, 'old-binary');
-    makeStaging(stagingDir, 'new-binary');
-    // This release didn't touch migrations — staging legitimately omits them.
-    rmSync(join(stagingDir, 'drizzle'), { recursive: true, force: true });
-
-    expect(() => applyUpdateSwap(stagingDir, installDir)).not.toThrow();
-
-    expect(readFileSync(join(installDir, binaryName), 'utf8')).toBe('new-binary');
-    expect(readFileSync(join(installDir, 'out', 'index.html'), 'utf8')).toBe('new-ui');
-    // Untouched, still has the pre-existing migration.
-    expect(readFileSync(join(installDir, 'drizzle', 'migrations', '0000_x.sql'), 'utf8')).toBe(
-      'old-migration',
-    );
-    expect(existsSync(stagingDir)).toBe(false);
+    expect(readFileSync(join(installDir, 'filenet.exe'), 'utf8')).toBe('new-binary');
   });
 });
 

@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 
 import { type Db, applyMigrations, createDb } from '../db';
 import type { UpdateManager, UpdateState } from '../updater';
-import { createUiServer, resolveStaticFile } from '../ui-server';
+import { createUiServer, resolveEmbeddedFile, resolveStaticFile } from '../ui-server';
 import { generateIdentity } from '../identity';
 
 const TEST_DB_PATH = './data/test-ui-server.db';
@@ -39,7 +39,9 @@ function req(path: string, options?: RequestInit) {
   return new Request(`http://localhost${path}`, options);
 }
 
-function makeHandler(overrides?: Partial<{ isDev: boolean; devOrigin: string }>) {
+function makeHandler(
+  overrides?: Partial<{ isDev: boolean; devOrigin: string; embeddedUi: Map<string, string> }>,
+) {
   return createUiServer({
     identity,
     db,
@@ -70,7 +72,40 @@ afterAll(async () => {
   );
 });
 
+describe('resolveEmbeddedFile', () => {
+  const files = new Map([
+    ['index.html', '/$bunfs/root/index-1.html'],
+    ['settings.html', '/$bunfs/root/settings-2.html'],
+    ['nested/index.html', '/$bunfs/root/index-3.html'],
+    ['_next/static/app.js', '/$bunfs/root/app-4.js'],
+  ]);
+
+  it.each([
+    ['/', '/$bunfs/root/index-1.html'],
+    ['/settings', '/$bunfs/root/settings-2.html'],
+    ['/nested', '/$bunfs/root/index-3.html'],
+    ['/_next/static/app.js', '/$bunfs/root/app-4.js'],
+    ['/missing', null],
+    ['/../package.json', null],
+    ['/constructor', null],
+  ])('resolves %s', (pathname, expected) => {
+    expect(resolveEmbeddedFile(files, pathname)).toBe(expected);
+  });
+});
+
 describe('createUiServer', () => {
+  it('serves embedded files, and an embedded 404 page, instead of outDir when present', async () => {
+    const embeddedUi = new Map([
+      ['index.html', join(outDir, 'settings.html')],
+      ['404.html', join(outDir, '404.html')],
+    ]);
+    const handler = makeHandler({ embeddedUi });
+    expect(await (await handler(req('/'))).text()).toBe('<html>settings</html>');
+    const missing = await handler(req('/settings'));
+    expect(missing.status).toBe(404);
+    expect(await missing.text()).toBe('<html>not found</html>');
+  });
+
   it('serves the root static file for /', async () => {
     const res = await makeHandler()(req('/'));
     expect(res.status).toBe(200);

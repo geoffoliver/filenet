@@ -11,6 +11,9 @@ build/
 # compiled single-binary releases
 dist/
 
+# entry point generated for compiled binaries
+*.generated.ts
+
 # database
 data/*.db
 data/*.db-journal

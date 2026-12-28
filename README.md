@@ -60,11 +60,9 @@ dependency — no separate Node/Bun/npm install required.
 1. Download `filenet-bun-<platform>.zip` from the Releases page for your
    platform (`linux-x64`, `linux-arm64`, `darwin-x64`, `darwin-arm64`,
    `windows-x64`).
-2. Extract it — you'll get `filenet` (the executable), an `out/` folder
-   (the UI), a `drizzle/migrations/` folder, and a `server/` folder (the
-   background scan, file-watcher, and hashing workers). Keep these four
-   together.
-3. Run the executable from that folder:
+2. Extract it. It contains one file, `filenet` (`filenet.exe` on Windows),
+   which you can keep anywhere.
+3. Run it:
 
    ```bash
    ./filenet
@@ -72,12 +70,26 @@ dependency — no separate Node/Bun/npm install required.
 
 4. Open `http://localhost:3000` in a browser to finish setup.
 
+Your settings, identity, chats, and file index are stored in one database:
+
+| Platform | Location                                                                              |
+| -------- | ------------------------------------------------------------------------------------- |
+| macOS    | `~/Library/Application Support/Filenet/filenet.db`                                    |
+| Windows  | `%LOCALAPPDATA%\Filenet\filenet.db`                                                   |
+| Linux    | `~/.local/share/filenet/filenet.db` (or under `$XDG_DATA_HOME`, if you have that set) |
+
+Versions up to 0.2.10 kept it in a `data/` folder wherever the app was
+launched from. The first time a newer version runs, it copies the most
+recently used one to the location above and leaves the original alone. The
+location in use is printed at startup.
+
 Configuration is via environment variables: `PORT` (UI + management API,
 default `3000`), `P2P_PORT` (default: the listening port configured in
-Settings), `DATABASE_URL` (default: `./data/filenet.db`, relative to
-wherever you run the executable from), `SCAN_LOG` (default unset; set to
-`1` to log background scan progress — folder scans started, running file
-count, and completion — to the console).
+Settings), `DATABASE_URL` (path to the database file, if you want it
+somewhere else), `OPEN_BROWSER` (set to `0` to not open a browser at
+startup, whatever the setting says), `SCAN_LOG` (default unset; set to `1`
+to log background scan progress — folder scans started, running file count,
+and completion — to the console).
 
 Scanning your shared folders (hashing every file, extracting metadata) and
 watching them for changes both run on separate background threads from the
@@ -89,9 +101,11 @@ files hash in parallel — a real win for libraries with large files, since
 hashing is normally the slowest part of indexing. `SCAN_LOG=1` is useful
 for confirming a big initial scan is actually making progress.
 
-To build these yourself: `bun run build:binaries` (requires Bun, plus
+To build these yourself: `bun run build:binaries` (every platform) or, for
+one, `bash scripts/build-binaries.sh bun-darwin-arm64`. This requires Bun, plus
 `bash`, `zip`, and a SHA-256 tool (`sha256sum` or `shasum`) on your PATH —
-all standard on macOS/Linux; on Windows, run it under WSL or Git Bash).
+all standard on macOS/Linux; on Windows, run it under WSL or Git Bash.
+Check a build with `bun scripts/smoke-binary.ts <path to filenet>`.
 
 Filenet checks for new releases automatically (interval configurable in
 Settings, default once every 24 hours — set to `0` to disable), downloads
@@ -100,15 +114,22 @@ update** button in Settings once one is ready. Forks can point their users
 at their own releases by setting the "Update repository" field in Settings
 (`owner/repo`, default `geoffoliver/filenet`).
 
-If the app doesn't come back up after clicking **Restart to update**, the
-swap is crash-safe: the previous version is left behind as `.old` siblings
-in the install directory rather than being deleted outright. Look for
-`filenet.old` (`filenet.exe.old` on Windows), `out.old`,
-`drizzle/migrations.old`, `server/scan-worker.js.old`,
-`server/watcher-worker.js.old`, and `server/hash-worker.js.old` next to
-their non-`.old` counterparts, and rename each one back over the original
-to restore the last working
-version.
+If the app doesn't come back up after clicking **Restart to update**, look
+for `filenet.old` (`filenet.exe.old` on Windows) next to the executable. It's
+the previous version, kept when an update couldn't be completed; rename it
+back to `filenet` to restore it.
+
+### File watching
+
+Changes in your shared folders are picked up as they happen, using the
+operating system's own change notifications. If a shared folder is on a drive
+that gets unplugged, its files stay in the index, and the folder is rescanned
+when the drive comes back.
+
+On Linux, every subfolder counts against the kernel's inotify watch limit.
+With a very large library you may need to raise
+`fs.inotify.max_user_watches`; a message is logged if watching can't start,
+and scanning still works without it.
 
 ## Configuration
 

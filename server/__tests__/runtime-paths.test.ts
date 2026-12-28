@@ -1,44 +1,110 @@
-import { afterEach, describe, expect, it } from 'bun:test';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { afterEach, beforeEach, describe, expect, it } from 'bun:test';
+import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 
-import { isCompiledBinary, resolveAssetPath, resolveWorkerPath } from '../runtime-paths';
+import {
+  type DatabasePathContext,
+  defaultDatabaseLocation,
+  isCompiledBinary,
+  resolveAssetPath,
+  resolveWorkerPath,
+} from '../runtime-paths';
 
 describe('resolveAssetPath', () => {
-  const tmpDirs: string[] = [];
+  it('resolves relative to the repo root', () => {
+    expect(resolveAssetPath('drizzle/migrations', join('/repo', 'server'))).toBe(
+      join('/repo', 'drizzle', 'migrations'),
+    );
+  });
+});
 
-  afterEach(() => {
-    for (const dir of tmpDirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+describe('defaultDatabaseLocation', () => {
+  let root: string;
+  let context: DatabasePathContext;
+
+  beforeEach(() => {
+    root = mkdtempSync(join(tmpdir(), 'filenet-dbpath-'));
+    context = {
+      compiled: true,
+      cwd: join(root, 'launch'),
+      installDir: join(root, 'install'),
+      home: join(root, 'home'),
+      platform: 'darwin',
+      env: {},
+    };
   });
 
-  it('resolves relative to the repo root when running from source', () => {
-    const repoRoot = mkdtempSync(join(tmpdir(), 'filenet-paths-'));
-    tmpDirs.push(repoRoot);
-    const serverDir = join(repoRoot, 'server');
-    mkdirSync(serverDir, { recursive: true });
-    mkdirSync(join(repoRoot, 'drizzle', 'migrations'), { recursive: true });
+  afterEach(() => rmSync(root, { recursive: true, force: true }));
 
-    const resolved = resolveAssetPath('drizzle/migrations', serverDir, '/unused/exec');
+  function makeDb(dir: string, name: string, writtenAt: number): string {
+    mkdirSync(dir, { recursive: true });
+    const path = join(dir, name);
+    writeFileSync(path, '');
+    utimesSync(path, writtenAt, writtenAt);
+    return path;
+  }
 
-    expect(resolved).toBe(join(repoRoot, 'drizzle', 'migrations'));
+  const userPath = () =>
+    join(context.home ?? '', 'Library', 'Application Support', 'Filenet', 'filenet.db');
+
+  it('uses ./data when running from source, whatever else exists', () => {
+    makeDb(join(context.installDir, 'data'), 'filenet.db', 2000);
+    expect(defaultDatabaseLocation({ ...context, compiled: false })).toEqual({
+      path: join(context.cwd, 'data', 'filenet.db'),
+      importFrom: null,
+    });
   });
 
-  it('falls back to the executable directory when the source-relative path does not exist', () => {
-    const repoRoot = mkdtempSync(join(tmpdir(), 'filenet-paths-'));
-    tmpDirs.push(repoRoot);
-    const serverDir = join(repoRoot, 'server');
-    mkdirSync(serverDir, { recursive: true });
-    // No drizzle/migrations created here — simulates the compiled-binary
-    // case where import.meta.dir is a synthetic path with nothing on disk.
+  it('uses the standard per-user folder on each platform', () => {
+    const { home = '' } = context;
+    const pathFor = (platform: NodeJS.Platform, env = {}) =>
+      defaultDatabaseLocation({ ...context, platform, env }).path;
 
-    const execDir = mkdtempSync(join(tmpdir(), 'filenet-exec-'));
-    tmpDirs.push(execDir);
-    const execPath = join(execDir, 'filenet');
+    expect(pathFor('darwin')).toBe(userPath());
+    expect(pathFor('linux')).toBe(join(home, '.local', 'share', 'filenet', 'filenet.db'));
+    expect(pathFor('linux', { XDG_DATA_HOME: '/xdg' })).toBe(join('/xdg', 'filenet', 'filenet.db'));
+    expect(pathFor('win32')).toBe(join(home, 'AppData', 'Local', 'Filenet', 'filenet.db'));
+    expect(pathFor('win32', { LOCALAPPDATA: '/local' })).toBe(
+      join('/local', 'Filenet', 'filenet.db'),
+    );
+  });
 
-    const resolved = resolveAssetPath('drizzle/migrations', serverDir, execPath);
+  it('imports nothing for a brand new install', () => {
+    expect(defaultDatabaseLocation(context).importFrom).toBeNull();
+  });
 
-    expect(resolved).toBe(join(execDir, 'drizzle', 'migrations'));
+  it('imports the most recently used old database however the app is launched', () => {
+    const { home = '', installDir } = context;
+    makeDb(join(installDir, 'data'), 'filenet.db', 1000);
+    const real = makeDb(join(home, 'data'), 'filenet.db', 2000);
+
+    for (const cwd of [home, installDir, '/']) {
+      expect(defaultDatabaseLocation({ ...context, cwd })).toEqual({
+        path: userPath(),
+        importFrom: real,
+      });
+    }
+  });
+
+  it('counts writes that are still in the write-ahead log', () => {
+    const { home = '', installDir } = context;
+    const beside = makeDb(join(installDir, 'data'), 'filenet.db', 1000);
+    makeDb(join(installDir, 'data'), 'filenet.db-wal', 3000);
+    makeDb(join(home, 'data'), 'filenet.db', 2000);
+
+    expect(defaultDatabaseLocation(context).importFrom).toBe(beside);
+  });
+
+  it('finds an old database in the launch folder', () => {
+    const path = makeDb(join(context.cwd, 'data'), 'filenet.db', 1000);
+    expect(defaultDatabaseLocation(context).importFrom).toBe(path);
+  });
+
+  it('never imports over an existing per-user database', () => {
+    makeDb(join(context.cwd, 'data'), 'filenet.db', 5000);
+    makeDb(join(userPath(), '..'), 'filenet.db', 1000);
+    expect(defaultDatabaseLocation(context)).toEqual({ path: userPath(), importFrom: null });
   });
 });
 
@@ -83,24 +149,14 @@ describe('resolveWorkerPath', () => {
     tmpDirs.push(serverDir);
     writeFileSync(join(serverDir, 'scan-worker.ts'), '');
 
-    const resolved = resolveWorkerPath('scan-worker', serverDir, '/unused/exec');
+    const resolved = resolveWorkerPath('scan-worker', serverDir);
 
     expect(resolved).toBe(join(serverDir, 'scan-worker.ts'));
   });
 
-  it('falls back to the bundled .js file next to the executable when the .ts source does not exist', () => {
-    const serverDir = mkdtempSync(join(tmpdir(), 'filenet-worker-src-'));
-    tmpDirs.push(serverDir);
-    // No scan-worker.ts written — simulates the compiled-binary case where
-    // import.meta.dir is a synthetic path with nothing on disk.
-
-    const execDir = mkdtempSync(join(tmpdir(), 'filenet-worker-exec-'));
-    tmpDirs.push(execDir);
-    const execPath = join(execDir, 'filenet');
-
-    const resolved = resolveWorkerPath('scan-worker', serverDir, execPath);
-
-    expect(resolved).toBe(join(execDir, 'server', 'scan-worker.js'));
+  it('resolves to the embedded .js sibling when the .ts source does not exist', () => {
+    const embeddedDir = join('/$bunfs', 'root');
+    expect(resolveWorkerPath('scan-worker', embeddedDir)).toBe(join(embeddedDir, 'scan-worker.js'));
   });
 
   it('resolves a differently-named worker independently', () => {
@@ -108,7 +164,7 @@ describe('resolveWorkerPath', () => {
     tmpDirs.push(serverDir);
     writeFileSync(join(serverDir, 'watcher-worker.ts'), '');
 
-    const resolved = resolveWorkerPath('watcher-worker', serverDir, '/unused/exec');
+    const resolved = resolveWorkerPath('watcher-worker', serverDir);
 
     expect(resolved).toBe(join(serverDir, 'watcher-worker.ts'));
   });

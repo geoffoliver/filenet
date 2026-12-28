@@ -198,6 +198,8 @@
 
 ---
 
+- [ ] Menu bar / system tray app so there's no terminal window — "Open Filenet" and "Quit" items. macOS needs a `.app` bundle, Windows a build with `--windows-hide-console`, and each needs a small native tray helper; Linux tray support varies by desktop, so keep it optional there. (Data already lives in the per-user folder, which this needs: apps launched by double-click don't start in a useful folder.)
+
 ## Cosmetic
 
 - [x] Format numbers (numeraljs or something) -- for example file counts/filesizes on dashboard. — `formatCount` in `app/lib/api.ts` uses the built-in `Intl`/`.toLocaleString('en-US')` rather than pulling in numeral (33.6KB, unmaintained since 2022) for what's just thousands-separator grouping; wired into the Home dashboard's shared-files/downloads counts

@@ -6,6 +6,7 @@ import {
   readdirSync,
   renameSync,
   rmSync,
+  rmdirSync,
 } from 'node:fs';
 import { dirname, join, resolve, sep } from 'node:path';
 
@@ -224,94 +225,60 @@ export async function downloadAndStage(
   return versionDir;
 }
 
-// `out` and the binary are REQUIRED — per scripts/build-binaries.sh, every
-// valid release always packages both, so a release missing either is
-// mispackaged and must not be applied. `drizzle/migrations` and the
-// background workers (server/scan-worker.js, server/watcher-worker.js,
-// server/hash-worker.js — see indexer.ts's scanAndIndex, watcher.ts's
-// startFileWatcher, hash-pool.ts's HashWorkerPool, and
-// runtime-paths.ts's resolveWorkerPath) stay OPTIONAL for
-// forward-compatibility (a release with no migration or worker changes may
-// legitimately omit them), matching the original design intent, even
-// though in practice today's build script always includes all of them too.
-const OPTIONAL_ENTRIES = [
+// What releases up to 0.2.10 unpacked next to the executable. It's all
+// inside the executable now, so the swap clears these out. Nothing else in
+// the install folder is touched: `data/` may be the user's database.
+const LEGACY_ENTRIES = [
+  'out',
   join('drizzle', 'migrations'),
   join('server', 'scan-worker.js'),
   join('server', 'watcher-worker.js'),
   join('server', 'hash-worker.js'),
 ];
 
+function removeLegacyFiles(installDir: string): void {
+  try {
+    for (const name of LEGACY_ENTRIES) {
+      rmSync(join(installDir, name), { recursive: true, force: true });
+    }
+    for (const name of ['drizzle', 'server']) {
+      const dir = join(installDir, name);
+      if (existsSync(dir) && readdirSync(dir).length === 0) rmdirSync(dir);
+    }
+  } catch (err) {
+    // Clutter, not a failed update.
+    console.warn('Could not remove files left over from an earlier version:', err);
+  }
+}
+
+// Runs in the *new* version's process (see runFinishUpdate), so an install
+// of any earlier version gets this version's idea of what a release holds.
 export function applyUpdateSwap(stagingDir: string, installDir: string): void {
   const binaryName = process.platform === 'win32' ? 'filenet.exe' : 'filenet';
-  const requiredEntries = [binaryName, 'out'];
+  const live = join(installDir, binaryName);
+  const staged = join(stagingDir, binaryName);
+  const old = `${live}.old`;
 
-  // Fail fast, before any file on the live install is touched, if a
-  // required entry is missing from the staged release. This is safer than
-  // swapping whatever entries ARE present and then discarding their .old
-  // backups in the cleanup below — which would otherwise happen even though
-  // the update as a whole never actually completed, leaving a
-  // partially-updated install with no recovery path and no error raised.
-  for (const name of requiredEntries) {
-    if (!existsSync(join(stagingDir, name))) {
-      throw new Error(`Staged update at ${stagingDir} is missing required entry: ${name}`);
-    }
+  // Fail before touching the live install.
+  if (!existsSync(staged)) {
+    throw new Error(`Staged update at ${stagingDir} is missing required entry: ${binaryName}`);
   }
 
-  const entries = [...requiredEntries, ...OPTIONAL_ENTRIES];
-  const oldPaths: string[] = [];
+  rmSync(old, { recursive: true, force: true });
+  if (existsSync(live)) renameSync(live, old);
+  // On Windows this process is running from the staged file, which locks it
+  // against being renamed (reading it is fine), so copy it there.
+  //
+  // If this throws, the .old backup is deliberately left for recovery.
+  if (process.platform === 'win32') copyFileSync(staged, live);
+  else renameSync(staged, live);
+  rmSync(old, { recursive: true, force: true });
 
-  for (const name of entries) {
-    const live = join(installDir, name);
-    const staged = join(stagingDir, name);
-    if (!existsSync(staged)) continue; // e.g. migrations unchanged in this release
+  removeLegacyFiles(installDir);
 
-    const old = `${live}.old`;
-    rmSync(old, { recursive: true, force: true });
-    if (existsSync(live)) {
-      renameSync(live, old);
-      oldPaths.push(old);
-    }
-    // Ensure the destination's parent directory exists before the
-    // copy/rename below — renameSync/copyFileSync both require it. This
-    // matters for nested entries (e.g. drizzle/migrations, whose parent is
-    // installDir/drizzle) if that intermediate directory doesn't already
-    // exist on the live install for any reason; it's a no-op for top-level
-    // entries like the binary and `out`, since dirname(installDir/out) is
-    // just installDir, which always exists by this point.
-    mkdirSync(dirname(live), { recursive: true });
-    // On Windows, the intermediate --finish-update process runs from the
-    // staged binary itself (see applyAndRestart's spawn), so the binary
-    // entry can't be renamed here — Windows locks a running executable's
-    // file against rename/delete (though reading it is still fine), which
-    // renameSync would need. Directories aren't subject to this lock.
-    if (process.platform === 'win32' && name === binaryName) {
-      copyFileSync(staged, live);
-    } else {
-      renameSync(staged, live);
-    }
-  }
-
-  // Only remove the .old backups (and the now-empty staging dir) after every
-  // entry has swapped successfully — if a rename above throws, the .old
-  // siblings from entries that already succeeded are deliberately left in
-  // place so a human can recover manually rather than being left with a
-  // half-updated, possibly non-functional install.
-  for (const old of oldPaths) rmSync(old, { recursive: true, force: true });
-
-  // Best-effort only: on Windows, stagingDir can still contain the staged
-  // binary that backs the currently-running --finish-update process image
-  // (copyFileSync, used for the win32 binary swap above, copies rather than
-  // moves it — see the comment on that branch), and deleting a directory
-  // that contains a locked, currently-executing file can throw a
-  // sharing-violation error even though the swap above fully succeeded. A
-  // leftover staging dir is harmless: downloadAndStage's stale-version
-  // cleanup will remove it whenever a future update check actually stages a
-  // newer version (that cleanup doesn't run on every check — only when
-  // downloadAndStage itself runs), so it may persist indefinitely if this
-  // is the last update ever applied. A human can also delete
-  // .filenet-update/<version>/ by hand if that ever matters. Either way,
-  // failing to remove it here must never block the relaunch that already
-  // succeeded at swapping the real files.
+  // Best-effort: on Windows the staging folder still holds this process's
+  // own running executable, which can't be deleted. A leftover is harmless
+  // (downloadAndStage clears old ones) and must not block the relaunch.
   try {
     rmSync(stagingDir, { recursive: true, force: true });
   } catch {
@@ -384,7 +351,7 @@ export async function runFinishUpdate(
 
   const binaryName = process.platform === 'win32' ? 'filenet.exe' : 'filenet';
   // cwd is the ORIGINAL launch directory (not installDir) so relative paths
-  // the app resolves at startup — e.g. the default DATABASE_URL in db.ts —
+  // the app resolves at startup — e.g. an existing data/ folder, see runtime-paths.ts —
   // point at the same location they did before the update, even when the
   // app was launched from a directory other than the install dir.
   const child = spawnImpl({
