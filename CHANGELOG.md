@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-28
+
 ### Changed
 
 - **The standalone app is now one file per platform** — the UI, database migrations, background workers, and file watcher are all inside the executable, so there are no more `out/`, `drizzle/`, and `server/` folders to keep next to it. Updating from 0.2.10 or earlier leaves those old folders behind; they can be deleted.
