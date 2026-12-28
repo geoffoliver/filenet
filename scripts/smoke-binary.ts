@@ -96,8 +96,11 @@ async function smokeFreshInstall(): Promise<void> {
   const install = makeDir('fresh', 'install');
   const shared = makeDir('fresh', 'shared');
   copyFileSync(join(FIXTURES, 'sample.mp3'), join(shared, 'existing.mp3'));
+  // Started from another folder, whose .env must be ignored.
+  const launch = makeDir('fresh', 'launch');
+  writeFileSync(join(launch, '.env'), 'DATABASE_URL=./wrong.db');
   const app = Bun.spawn([placeBinary(install)], {
-    cwd: install,
+    cwd: launch,
     env: envFor(home),
     stdio: ['ignore', 'inherit', 'inherit'],
   });
@@ -111,6 +114,9 @@ async function smokeFreshInstall(): Promise<void> {
     const script = /src="(\/_next\/[^"]+\.js)"/.exec(html)?.[1];
     const js = await fetch(`${base}${script}`);
     check('UI script is served as JavaScript', js.ok && isType(js, 'javascript'), script);
+    const scripts = [...html.matchAll(/src="(\/_next\/[^"]+\.js)"/g)].map((match) => match[1]);
+    const code = await Promise.all(scripts.map(async (s) => (await fetch(base + s)).text()));
+    check('UI is not tied to the dev API port', !code.some((c) => c.includes('location.hostname')));
 
     const saved = await fetch(`${base}/api/settings`, {
       method: 'PATCH',
@@ -130,6 +136,8 @@ async function smokeFreshInstall(): Promise<void> {
     check('database is in the per-user folder', existsSync(databaseIn(home)), databaseIn(home));
     const beside = readdirSync(install);
     check('nothing is written beside the executable', beside.length === 1, beside);
+    const launched = readdirSync(launch);
+    check('nothing is written to the launch folder', launched.length === 1, launched);
   } finally {
     app.kill();
     await app.exited;

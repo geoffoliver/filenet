@@ -34,6 +34,8 @@ done
 VERSION=$(bun -e "console.log(require('./package.json').version)")
 
 rm -rf dist
+# (package.json's build script blanks NEXT_PUBLIC_DEV_API_PORT, which Bun would
+# otherwise load from .env.development, tying the UI to port 3000.)
 bun run build
 bun scripts/generate-binary-entry.ts
 
@@ -55,7 +57,11 @@ for target in "${TARGETS[@]}"; do
   # own), so dev-only behavior (e.g. permissive CORS in server/ui-server.ts)
   # can never be active in a shipped executable, and the auto-updater
   # (server/updater.ts) always knows its own version.
+  #
+  # Don't read .env or bunfig.toml from whatever folder the app happens to
+  # be started in.
   bun build --compile --target="$target" \
+    --no-compile-autoload-dotenv --no-compile-autoload-bunfig \
     --define "process.env.NODE_ENV=\"production\"" \
     --define "process.env.APP_VERSION=\"${VERSION}\"" \
     --outfile "${outdir}/${binary_name}" \
