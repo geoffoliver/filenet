@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Indexing progress** — the dashboard and Settings → Files now show what a scan is doing: how many new or changed files are left, how much data, the speed, the time remaining, and the current file. They also name shared folders that can't be found (such as an unplugged drive) and report files that couldn't be read. Dashboard counts update without a refresh.
+
+### Changed
+
+- **Scans check everything before reading anything** — unchanged files are confirmed in one quick pass first, instead of waiting in line behind large new ones.
+
 ## [0.3.0] - 2026-12-28
 
 ### Changed

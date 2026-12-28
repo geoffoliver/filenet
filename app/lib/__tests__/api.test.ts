@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 
-import { apiUrl, formatCount } from '../api';
+import { apiUrl, formatCount, formatTimeAgo } from '../api';
 
 let originalDevApiPort: string | undefined;
 let originalWindow: unknown;
@@ -19,6 +19,20 @@ afterEach(() => {
 function installFakeWindow(protocol: string, hostname: string): void {
   (globalThis as any).window = { location: { protocol, hostname } };
 }
+
+describe('formatTimeAgo', () => {
+  const NOW = Date.parse('2026-12-28T12:00:00Z');
+  test.each([
+    ['2026-12-28T11:59:30Z', 'just now'],
+    ['2026-12-28T12:00:30Z', 'just now'],
+    ['2026-12-28T11:59:00Z', '1 minute ago'],
+    ['2026-12-28T11:01:00Z', '59 minutes ago'],
+    ['2026-12-28T10:00:00Z', '2 hours ago'],
+    ['2026-12-25T12:00:00Z', '3 days ago'],
+  ])('%s is %s', (iso, expected) => {
+    expect(formatTimeAgo(iso, NOW)).toBe(expected);
+  });
+});
 
 describe('apiUrl', () => {
   test('returns a plain relative path when NEXT_PUBLIC_DEV_API_PORT is unset (production: same-origin)', () => {

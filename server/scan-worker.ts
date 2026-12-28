@@ -2,6 +2,7 @@ import { cpus } from 'node:os';
 
 import { type ScanWorkerRequest, type ScanWorkerResponse, performScan } from './indexer';
 import { HashWorkerPool } from './hash-pool';
+import type { ScanProgress } from './scan-status';
 import { createDb } from './db';
 
 // Runs the actual scanAndIndex work (see server/indexer.ts) on a thread
@@ -13,6 +14,9 @@ import { createDb } from './db';
 // time on this thread.
 
 const PROGRESS_LOG_INTERVAL = 500;
+// How often progress is passed on for display. Files finish far faster than
+// this during the checking pass.
+const PROGRESS_REPORT_MS = 500;
 // Inherited from the parent process by default (see WorkerOptions.env);
 // set SCAN_LOG=1 when starting the server to see scan progress in the logs.
 const scanLogEnabled = !!process.env.SCAN_LOG;
@@ -42,17 +46,29 @@ self.onmessage = async (event: MessageEvent<ScanWorkerRequest>) => {
   const db = createDb(dbPath);
   const startedAt = Date.now();
   const pool = getHashPool();
+  let latest: ScanProgress | null = null;
+  const reportTimer = setInterval(() => {
+    if (!latest) return;
+    const response: ScanWorkerResponse = { type: 'progress', progress: latest };
+    postMessage(response);
+    latest = null;
+  }, PROGRESS_REPORT_MS);
+  let logged = 0;
   try {
     if (scanLogEnabled) {
       console.log(`[scan] starting: ${folders.length} folder(s), ${pool.size} hash worker(s)`);
     }
-    const { indexed, removed } = await performScan(db, folders, scanStart, {
+    const { indexed, removed, unreadable } = await performScan(db, folders, scanStart, {
       hashFn: pool.hash,
       concurrency: pool.size,
-      onProgress: (count) => {
-        if (scanLogEnabled && count % PROGRESS_LOG_INTERVAL === 0) {
+      onProgress: (progress) => {
+        latest = progress;
+        if (scanLogEnabled && progress.filesDone >= logged + PROGRESS_LOG_INTERVAL) {
+          logged = progress.filesDone;
           const elapsedSec = ((Date.now() - startedAt) / 1000).toFixed(1);
-          console.log(`[scan] ${count} files indexed so far (${elapsedSec}s elapsed)`);
+          console.log(
+            `[scan] ${logged} of ${progress.filesTotal} new or changed files read (${elapsedSec}s elapsed)`,
+          );
         }
       },
     });
@@ -60,7 +76,7 @@ self.onmessage = async (event: MessageEvent<ScanWorkerRequest>) => {
       const elapsedSec = ((Date.now() - startedAt) / 1000).toFixed(1);
       console.log(`[scan] done: ${indexed} indexed, ${removed} removed (${elapsedSec}s)`);
     }
-    const response: ScanWorkerResponse = { type: 'done', indexed, removed };
+    const response: ScanWorkerResponse = { type: 'done', indexed, removed, unreadable };
     postMessage(response);
   } catch (err) {
     if (scanLogEnabled) {
@@ -72,6 +88,7 @@ self.onmessage = async (event: MessageEvent<ScanWorkerRequest>) => {
     };
     postMessage(response);
   } finally {
+    clearInterval(reportTimer);
     db.$client.close();
   }
 };

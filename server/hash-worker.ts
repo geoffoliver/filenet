@@ -14,6 +14,7 @@ export interface HashWorkerRequest {
 
 export type HashWorkerResponse =
   | { id: number; sha256: string }
+  | { id: number; bytesRead: number }
   // `code` preserves e.g. ENOENT/EACCES/ENOTDIR across the postMessage
   // boundary — without it, performScan's per-file error handling
   // (server/indexer.ts) can't tell "file became unreadable, skip it" from
@@ -21,10 +22,19 @@ export type HashWorkerResponse =
   // both would otherwise arrive as a plain message string.
   | { id: number; error: string; code?: string };
 
+const PROGRESS_INTERVAL_MS = 250;
+
 self.onmessage = async (event: MessageEvent<HashWorkerRequest>) => {
   const { id, path } = event.data;
   try {
-    const sha256 = await hashFile(path);
+    let lastReported = Date.now();
+    const sha256 = await hashFile(path, (bytesRead) => {
+      const now = Date.now();
+      if (now - lastReported < PROGRESS_INTERVAL_MS) return;
+      lastReported = now;
+      const progress: HashWorkerResponse = { id, bytesRead };
+      postMessage(progress);
+    });
     const response: HashWorkerResponse = { id, sha256 };
     postMessage(response);
   } catch (err) {

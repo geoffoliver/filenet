@@ -4,6 +4,7 @@ import { resolveWorkerPath } from './runtime-paths';
 interface PendingEntry {
   resolve: (sha256: string) => void;
   reject: (err: Error) => void;
+  onProgress?: (bytesRead: number) => void;
 }
 
 // A small pool of persistent hash-worker threads (server/hash-worker.ts)
@@ -27,6 +28,10 @@ export class HashWorkerPool {
         const msg = event.data;
         const entry = pending.get(msg.id);
         if (!entry) return;
+        if ('bytesRead' in msg) {
+          entry.onProgress?.(msg.bytesRead);
+          return;
+        }
         pending.delete(msg.id);
         if ('error' in msg) {
           const err = new Error(msg.error) as NodeJS.ErrnoException;
@@ -68,7 +73,7 @@ export class HashWorkerPool {
     return this.workers.length;
   }
 
-  hash = (path: string): Promise<string> => {
+  hash = (path: string, onProgress?: (bytesRead: number) => void): Promise<string> => {
     if (this.workers.length === 0) {
       return Promise.reject(new Error('HashWorkerPool has no workers (already terminated?)'));
     }
@@ -79,7 +84,7 @@ export class HashWorkerPool {
     const id = this.nextId++;
     const pending = this.pendingByWorker[idx];
     return new Promise((resolve, reject) => {
-      pending.set(id, { resolve, reject });
+      pending.set(id, { resolve, reject, onProgress });
       const request: HashWorkerRequest = { id, path };
       try {
         this.workers[idx].postMessage(request);

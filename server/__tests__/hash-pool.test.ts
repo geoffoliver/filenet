@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from 'bun:test';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, rm, truncate, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 
@@ -33,6 +33,22 @@ describe('HashWorkerPool', () => {
 
     expect(pooled).toBe(direct);
   });
+
+  it('reports how far it has got through a large file', async () => {
+    tmpDir = await mkdtemp(join(tmpdir(), 'filenet-hash-pool-'));
+    const path = join(tmpDir, 'large.bin');
+    const size = 1024 ** 3;
+    await writeFile(path, '');
+    await truncate(path, size); // sparse: takes no real disk space
+
+    pool = new HashWorkerPool(1, SERVER_DIR);
+    const reports: number[] = [];
+    await pool.hash(path, (bytesRead) => reports.push(bytesRead));
+
+    expect(reports.length).toBeGreaterThan(0);
+    expect(reports).toEqual([...reports].sort((a, b) => a - b));
+    expect(reports.at(-1)).toBeLessThanOrEqual(size);
+  }, 20_000);
 
   it('hashes many files concurrently across the pool', async () => {
     tmpDir = await mkdtemp(join(tmpdir(), 'filenet-hash-pool-'));

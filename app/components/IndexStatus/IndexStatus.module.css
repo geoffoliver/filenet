@@ -1,0 +1,66 @@
+@reference 'tailwindcss';
+
+.panel {
+  @apply flex
+    flex-col
+    gap-2
+    px-6
+    py-4
+    rounded-[var(--radius-md)]
+    border
+    border-[var(--border)]
+    bg-[var(--bg-surface)]
+    text-sm
+    text-[var(--text-primary)];
+}
+
+.headline {
+  @apply flex
+    flex-wrap
+    justify-between
+    gap-x-4;
+}
+
+.count {
+  @apply text-[var(--text-secondary)]
+    tabular-nums;
+}
+
+.ok {
+  @apply text-[var(--color-success)];
+}
+
+.track {
+  @apply h-2
+    rounded-full
+    overflow-hidden
+    bg-[var(--bg-elevated)];
+}
+
+.fill {
+  @apply h-full
+    rounded-full
+    bg-[var(--color-primary)]
+    transition-[width]
+    duration-300;
+}
+
+.detail {
+  @apply text-xs
+    text-[var(--text-secondary)]
+    tabular-nums;
+}
+
+.current {
+  @apply truncate;
+}
+
+.warning {
+  @apply text-xs
+    text-[var(--color-danger)];
+}
+
+.path {
+  @apply font-mono
+    break-all;
+}

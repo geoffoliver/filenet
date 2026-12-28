@@ -977,6 +977,31 @@ describe('PATCH /api/settings', () => {
 // POST /api/rescan
 // ---------------------------------------------------------------------------
 
+describe('GET /api/index-status', () => {
+  it('describes the index and names shared folders that are missing', async () => {
+    const dir = join(tmpDir, 'index-status');
+    await mkdir(dir);
+    await writeFile(join(dir, 'a.txt'), 'a');
+    const missing = join(tmpDir, 'index-status-unplugged');
+    await makeHandler()(jsonReq('/api/settings', 'PATCH', { sharedFolders: [dir, missing] }));
+    const during = await (await makeHandler()(req('/api/index-status'))).json();
+    expect(during.scanning).toBe(true);
+    await waitFor(() => !isScanning());
+
+    const res = await makeHandler()(req('/api/index-status'));
+
+    expect(res.status).toBe(200);
+    expect(await res.json()).toMatchObject({
+      scanning: false,
+      indexedFiles: 1,
+      folderCount: 2,
+      unavailableFolders: [missing],
+      lastCompletedAt: expect.any(String),
+      error: null,
+    });
+  });
+});
+
 describe('POST /api/rescan', () => {
   it('returns 202 immediately without waiting for the scan to finish', async () => {
     const dir = join(tmpDir, 'rescan-basic');

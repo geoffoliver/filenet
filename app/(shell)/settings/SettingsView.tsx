@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 
 import FolderPicker from '../../components/FolderPicker/FolderPicker';
+import IndexStatus from '../../components/IndexStatus/IndexStatus';
 
 import {
   type NotificationPermissionState,
@@ -347,6 +348,7 @@ function FilesSection({
               Add
             </button>
           </div>
+          <IndexStatus />
         </div>
 
         <div className={styles.field}>

@@ -18,6 +18,7 @@ import {
   startPeriodicRescan,
   stopScanWorker,
 } from '../indexer';
+import type { ScanProgress } from '../scan-status';
 import { sharedFiles } from '../schema';
 
 const TEST_DB_URL = 'file:./data/test-indexer.db';
@@ -464,6 +465,62 @@ describe('performScan', () => {
     await expect(performScan(db, [dir], new Date(), { hashFn, concurrency: 2 })).rejects.toThrow(
       'disk on fire',
     );
+  });
+
+  it('reports the full amount of work before reading, and bytes within a file as it goes', async () => {
+    const dir = join(tmpDir, 'perform-scan-progress');
+    await mkdir(dir);
+    await writeFile(join(dir, 'known.txt'), 'known');
+    await performScan(db, [dir], new Date());
+    await writeFile(join(dir, 'new.txt'), '0123456789');
+
+    const reports: ScanProgress[] = [];
+    await performScan(db, [dir], new Date(), {
+      onProgress: (progress) => reports.push(progress),
+      hashFn: async (path, onProgress) => {
+        onProgress?.(4);
+        return hashFile(path);
+      },
+    });
+
+    const reading = reports.filter((r) => r.phase === 'reading');
+    expect(reading[0]).toMatchObject({
+      filesChecked: 2,
+      filesTotal: 1,
+      filesDone: 0,
+      bytesTotal: 10,
+      bytesDone: 0,
+    });
+    expect(reading.map((r) => r.bytesDone)).toContain(4);
+    expect(reading.at(-1)).toMatchObject({ filesDone: 1, bytesDone: 10 });
+  });
+
+  it('finishes checking unchanged files before reading any new one', async () => {
+    const dir = join(tmpDir, 'perform-scan-order');
+    await mkdir(dir);
+    await writeFile(join(dir, 'z-known.txt'), 'known');
+    await performScan(db, [dir], new Date(1000));
+    await writeFile(join(dir, 'a-new.txt'), 'new');
+
+    let knownSeenAt = 0;
+    await performScan(db, [dir], new Date(5000), {
+      hashFn: async (path) => {
+        knownSeenAt = findFile(join(dir, 'z-known.txt'))!.lastSeenAt.getTime();
+        return hashFile(path);
+      },
+    });
+    expect(knownSeenAt).toBe(5000);
+  });
+
+  it('counts unreadable items inside a folder, but not a missing folder itself', async () => {
+    const dir = join(tmpDir, 'perform-scan-unreadable');
+    await mkdir(dir);
+    await writeFile(join(dir, 'blocked.txt'), 'blocked');
+    const hashFn = async () => {
+      throw Object.assign(new Error('permission denied'), { code: 'EACCES' });
+    };
+    const result = await performScan(db, [dir, join(tmpDir, 'gone')], new Date(), { hashFn });
+    expect(result.unreadable).toBe(1);
   });
 });
 

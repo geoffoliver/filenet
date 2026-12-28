@@ -15,10 +15,11 @@ import {
   getTransfers,
 } from '../../lib/api';
 
+import IndexStatus from '../../components/IndexStatus/IndexStatus';
 import styles from './home.module.css';
 import transferStyles from '../transfers/transfers.module.css';
 
-const TRANSFERS_POLL_MS = 3000;
+const POLL_MS = 3000;
 const ACTIVE_STATES = new Set(['PENDING', 'DOWNLOADING', 'PAUSED']);
 
 type StatCardProps = {
@@ -86,18 +87,15 @@ export default function HomeView() {
   const [activeTransfers, setActiveTransfers] = useState<Transfer[]>([]);
   const mountedRef = useRef(true);
 
-  useEffect(() => {
-    let active = true;
-    getStats()
-      .then((s) => {
-        if (active) setStats(s);
-      })
-      .catch(() => {
-        if (active) setStatsError('Could not load stats. Is the server running?');
-      });
-    return () => {
-      active = false;
-    };
+  const loadStats = useCallback(async () => {
+    try {
+      const data = await getStats();
+      if (!mountedRef.current) return;
+      setStats(data);
+      setStatsError('');
+    } catch {
+      if (mountedRef.current) setStatsError('Could not load stats. Is the server running?');
+    }
   }, []);
 
   const loadTransfers = useCallback(async () => {
@@ -116,9 +114,9 @@ export default function HomeView() {
 
     async function runPoll() {
       while (mountedRef.current) {
-        await loadTransfers();
+        await Promise.all([loadStats(), loadTransfers()]);
         if (!mountedRef.current) break;
-        await new Promise<void>((resolve) => setTimeout(resolve, TRANSFERS_POLL_MS));
+        await new Promise<void>((resolve) => setTimeout(resolve, POLL_MS));
       }
     }
 
@@ -130,7 +128,7 @@ export default function HomeView() {
     return () => {
       mountedRef.current = false;
     };
-  }, [loadTransfers]);
+  }, [loadStats, loadTransfers]);
 
   return (
     <div className={styles.page}>
@@ -158,6 +156,10 @@ export default function HomeView() {
           label="Data downloaded"
           value={stats ? formatBytes(stats.downloads.totalSize) : '–'}
         />
+      </div>
+
+      <div className={styles.indexStatus}>
+        <IndexStatus />
       </div>
 
       <section className={styles.transfersSection}>

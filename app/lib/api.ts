@@ -33,6 +33,16 @@ export function formatEta(seconds: number | null): string {
   return `${h}h ${m % 60}m`;
 }
 
+export function formatTimeAgo(iso: string, now: number = Date.now()): string {
+  const minutes = Math.floor((now - Date.parse(iso)) / 60_000);
+  if (minutes < 1) return 'just now';
+  const plural = (n: number, unit: string) => `${n} ${unit}${n === 1 ? '' : 's'} ago`;
+  if (minutes < 60) return plural(minutes, 'minute');
+  const hours = Math.floor(minutes / 60);
+  if (hours < 24) return plural(hours, 'hour');
+  return plural(Math.floor(hours / 24), 'day');
+}
+
 // Fixed locale rather than the visitor's own: predictable output (matters
 // for tests) and this app has no other i18n infrastructure to plug into —
 // this is just thousands-separator grouping, not full localization.
@@ -234,6 +244,31 @@ export type Stats = {
 export async function getStats(): Promise<Stats> {
   const res = await fetch(apiUrl('/api/stats'));
   if (!res.ok) throw new Error('Failed to load stats');
+  return res.json();
+}
+
+export type IndexStatus = {
+  scanning: boolean;
+  phase: 'checking' | 'reading';
+  filesChecked: number;
+  filesTotal: number;
+  filesDone: number;
+  bytesTotal: number;
+  bytesDone: number;
+  currentFile: string | null;
+  speedBps: number;
+  etaSeconds: number | null;
+  lastCompletedAt: string | null;
+  unreadable: number;
+  error: string | null;
+  indexedFiles: number;
+  folderCount: number;
+  unavailableFolders: string[];
+};
+
+export async function getIndexStatus(): Promise<IndexStatus> {
+  const res = await fetch(apiUrl('/api/index-status'));
+  if (!res.ok) throw new Error('Failed to load index status');
   return res.json();
 }
 

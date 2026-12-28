@@ -6,6 +6,7 @@ import type { Changes } from 'bun:sqlite';
 
 import { SQL, and, eq, gte, lt, or, sql } from 'drizzle-orm';
 
+import { type ScanProgress, scanStatus } from './scan-status';
 import type { Db } from './db';
 import type { SharedFile } from './schema';
 import { extractMetadata } from './metadata';
@@ -55,17 +56,15 @@ export async function* scanDirectory(
   }
 }
 
-export async function indexFile(
+type HashFn = (path: string, onProgress?: (bytesRead: number) => void) => Promise<string>;
+
+// If the indexed row for `path` still matches the file's size and mtime,
+// marks it as seen and returns it; `row` is null for a new or changed file.
+async function touchIfUnchanged(
   db: Db,
   path: string,
-  lastSeenAt: Date = new Date(),
-  // Lets performScan inject a hash-worker-pool-backed hasher (see
-  // server/hash-pool.ts) so hashing many files during a bulk scan can run
-  // concurrently across cores; defaults to the plain in-thread hashFile for
-  // every other caller (the file watcher's single-file reactive path,
-  // direct tests) where pooling overhead isn't worth it.
-  hashFn: (path: string) => Promise<string> = hashFile,
-): Promise<SharedFile> {
+  lastSeenAt: Date,
+): Promise<{ row: SharedFile | null; size: bigint; fileModifiedAt: Date }> {
   const s = await lstat(path, { bigint: true });
   if (!s.isFile()) {
     const err = new Error(`not a regular file: ${path}`) as NodeJS.ErrnoException;
@@ -74,9 +73,7 @@ export async function indexFile(
   }
   const size = s.size;
   const fileModifiedAt = new Date(Number(s.mtimeMs));
-
-  // Fast path: size + mtime match — just touch lastSeenAt without re-hashing
-  const fastHit = db
+  const [row = null] = db
     .update(sharedFiles)
     .set({ lastSeenAt, updatedAt: lastSeenAt })
     .where(
@@ -88,9 +85,22 @@ export async function indexFile(
     )
     .returning()
     .all();
-  if (fastHit.length > 0) {
-    return fastHit[0];
-  }
+  return { row, size, fileModifiedAt };
+}
+
+export async function indexFile(
+  db: Db,
+  path: string,
+  lastSeenAt: Date = new Date(),
+  // Lets performScan inject a hash-worker-pool-backed hasher (see
+  // server/hash-pool.ts) so hashing many files during a bulk scan can run
+  // concurrently across cores; defaults to the plain in-thread hashFile for
+  // every other caller (the file watcher's single-file reactive path,
+  // direct tests) where pooling overhead isn't worth it.
+  hashFn: (path: string) => Promise<string> = hashFile,
+): Promise<SharedFile> {
+  const { row: unchanged, size, fileModifiedAt } = await touchIfUnchanged(db, path, lastSeenAt);
+  if (unchanged) return unchanged;
 
   // Full re-index
   const sha256 = await hashFn(path);
@@ -175,6 +185,19 @@ export function removeIndexedTree(db: Db, path: string): void {
     .run();
 }
 
+/** Shared folders a scan would skip because they're missing or not a folder. */
+export async function findUnavailableFolders(folders: string[]): Promise<string[]> {
+  const available = await Promise.all(
+    folders.map((folder) =>
+      lstat(folder).then(
+        (s) => s.isDirectory(),
+        () => false,
+      ),
+    ),
+  );
+  return folders.filter((_, i) => !available[i]);
+}
+
 // 35791 * 60_000 ms = 2_147_460_000 ms, just under setTimeout's 32-bit signed limit
 const MAX_RESCAN_INTERVAL_MINUTES = 35791;
 
@@ -195,22 +218,21 @@ export function isScanning(): boolean {
   return scanning;
 }
 
-// The actual walk-hash-index-cleanup work, factored out of scanAndIndex so
-// it can run standalone inside the scan worker (server/scan-worker.ts) --
-// scanAndIndex itself just dispatches to that worker so this CPU/IO-heavy
-// loop never runs on the same thread as the HTTP server (see CHANGELOG: a
-// scan over a large library used to make the whole app unresponsive for
-// seconds at a time). Kept independently exported/tested from the worker
-// dispatch itself, so the directory-walk/error-handling edge cases have
-// fast, direct test coverage that doesn't pay real thread-spawn overhead.
+export interface ScanResult {
+  indexed: number;
+  removed: number;
+  // Entries inside the shared folders that couldn't be read.
+  unreadable: number;
+}
+
 export interface PerformScanOptions {
-  onProgress?: (indexed: number) => void;
+  onProgress?: (progress: ScanProgress) => void;
   // Injected by scan-worker.ts as a hash-worker-pool-backed hasher (see
   // server/hash-pool.ts) so hashing many large files runs concurrently
   // across cores instead of one at a time on this thread. Defaults to the
   // plain in-thread hashFile, matching the pre-pool behavior every existing
   // caller (including every test) already expects.
-  hashFn?: (path: string) => Promise<string>;
+  hashFn?: HashFn;
   // How many indexFile calls (each starting with a hashFn call) may be in
   // flight at once. Should match the hash pool's size when hashFn is
   // pooled — concurrency beyond the pool size just queues extra requests
@@ -232,7 +254,7 @@ export async function performScan(
   folders: string[],
   scanStart: Date,
   options: PerformScanOptions = {},
-): Promise<{ indexed: number; removed: number }> {
+): Promise<ScanResult> {
   const { onProgress, hashFn = hashFile, concurrency: requestedConcurrency = 1 } = options;
   // Guard against 0/negative/NaN/Infinity: the loop below only throttles
   // dispatch when inFlight.size >= concurrency, so a non-finite or
@@ -244,83 +266,111 @@ export async function performScan(
   const seen = new Set<string>();
   let indexed = 0;
   const inaccessibleRoots: string[] = [];
+  const toRead: { path: string; size: number }[] = [];
+  const progress: ScanProgress = {
+    phase: 'checking',
+    filesChecked: 0,
+    filesTotal: 0,
+    filesDone: 0,
+    bytesTotal: 0,
+    bytesDone: 0,
+    currentFile: null,
+  };
+  const report = () => onProgress?.({ ...progress });
+
+  // Returns normally for problems with this one file, which shouldn't stop
+  // the scan, and rethrows anything unexpected.
+  function skipUnreadable(path: string, err: unknown): void {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT') return; // vanished since it was listed; treat as stale
+    if (code !== 'EACCES' && code !== 'ENOTDIR') throw err;
+    inaccessibleRoots.push(path);
+  }
 
   for (const folder of folders) {
-    try {
-      const folderStat = await lstat(folder);
-      if (!folderStat.isDirectory()) {
-        inaccessibleRoots.push(folder);
-        continue;
-      }
-    } catch (err) {
-      const code = (err as NodeJS.ErrnoException).code;
-      if (code === 'ENOENT' || code === 'EACCES' || code === 'ENOTDIR') {
-        inaccessibleRoots.push(folder);
-        continue;
-      }
-      throw err;
-    }
-
     const inaccessibleSubDirs = new Set<string>();
-    // Set by dispatch() below once an indexFile call throws something
-    // unexpected. Checked at the top of the loop, before the next
-    // dispatch, so no new work starts once known — though since nothing
-    // awaits between one iteration's dispatch and the next iteration's
-    // check unless the concurrency cap was hit (in which case the check
-    // right after that await catches it just as fast), this is really
-    // about reading clearly, not a behavior difference from checking
-    // right after dispatch instead. What's already in flight still drains
-    // via the final Promise.all rather than being abandoned mid-hash.
-    let fatalError: unknown = null;
-    const inFlight = new Set<Promise<void>>();
-
-    function dispatch(path: string): void {
-      const task = indexFile(db, path, scanStart, hashFn)
-        .then(() => {
-          indexed++;
-          onProgress?.(indexed);
-        })
-        .catch((err: unknown) => {
-          const code = (err as NodeJS.ErrnoException).code;
-          if (code === 'ENOENT') {
-            // File vanished between discovery and indexing — treat as stale
-          } else if (code === 'EACCES' || code === 'ENOTDIR') {
-            inaccessibleRoots.push(path);
-          } else if (fatalError === null) {
-            fatalError = err;
-          }
-        });
-      inFlight.add(task);
-      void task.finally(() => inFlight.delete(task));
-    }
-
     try {
+      if (!(await lstat(folder)).isDirectory()) {
+        inaccessibleRoots.push(folder);
+        continue;
+      }
       for await (const path of scanDirectory(folder, true, inaccessibleSubDirs)) {
-        if (fatalError !== null) break;
         if (seen.has(path)) continue;
         seen.add(path);
-        dispatch(path);
-        if (inFlight.size >= concurrency) {
-          await Promise.race(inFlight);
+        try {
+          const { row, size } = await touchIfUnchanged(db, path, scanStart);
+          if (row) indexed++;
+          else toRead.push({ path, size: Number(size) });
+        } catch (err) {
+          skipUnreadable(path, err);
         }
-      }
-      await Promise.all(inFlight);
-      if (fatalError !== null) throw fatalError;
-      for (const dir of inaccessibleSubDirs) {
-        inaccessibleRoots.push(dir);
+        progress.filesChecked++;
+        report();
       }
     } catch (err) {
       const code = (err as NodeJS.ErrnoException).code;
-      if (code === 'ENOENT' || code === 'EACCES' || code === 'ENOTDIR') {
-        inaccessibleRoots.push(folder);
-      } else {
-        throw err;
+      if (code !== 'ENOENT' && code !== 'EACCES' && code !== 'ENOTDIR') throw err;
+      inaccessibleRoots.push(folder);
+    }
+    inaccessibleRoots.push(...inaccessibleSubDirs);
+  }
+
+  progress.phase = 'reading';
+  progress.filesTotal = toRead.length;
+  progress.bytesTotal = toRead.reduce((total, file) => total + file.size, 0);
+  report();
+
+  let finishedBytes = 0;
+  const inFlight = new Map<string, number>(); // path -> bytes read so far
+  function updateBytes(): void {
+    progress.bytesDone = finishedBytes;
+    for (const bytes of inFlight.values()) progress.bytesDone += bytes;
+    report();
+  }
+
+  // Each of these takes the next file until there are none left, or until
+  // any of them hits an unexpected error.
+  let next = 0;
+  let failed = false;
+  async function readFiles(): Promise<void> {
+    while (!failed && next < toRead.length) {
+      const { path, size } = toRead[next++];
+      inFlight.set(path, 0);
+      progress.currentFile = path;
+      report();
+      try {
+        await indexFile(db, path, scanStart, (p) =>
+          hashFn(p, (bytesRead) => {
+            // A file still being written to can outgrow the size it had.
+            inFlight.set(path, Math.min(bytesRead, size));
+            updateBytes();
+          }),
+        );
+        indexed++;
+      } catch (err) {
+        try {
+          skipUnreadable(path, err);
+        } catch (fatal) {
+          failed = true;
+          throw fatal;
+        }
+      } finally {
+        inFlight.delete(path);
+        finishedBytes += size;
+        progress.filesDone++;
+        updateBytes();
       }
     }
   }
+  const readers = Array.from({ length: Math.min(concurrency, toRead.length) }, readFiles);
+  // Let whatever is mid-file finish before reporting a failure.
+  const outcomes = await Promise.allSettled(readers);
+  const failure = outcomes.find((outcome) => outcome.status === 'rejected');
+  if (failure) throw failure.reason;
 
   const removed = await removeStaleEntries(db, scanStart, inaccessibleRoots);
-  return { indexed, removed };
+  const unreadable = inaccessibleRoots.filter((path) => !folders.includes(path)).length;
+  return { indexed, removed, unreadable };
 }
 
 // Message protocol between scanAndIndex (below) and server/scan-worker.ts.
@@ -332,7 +382,8 @@ export interface ScanWorkerRequest {
 }
 
 export type ScanWorkerResponse =
-  | { type: 'done'; indexed: number; removed: number }
+  | ({ type: 'done' } & ScanResult)
+  | { type: 'progress'; progress: ScanProgress }
   | { type: 'error'; message: string };
 
 // Reused across scans rather than spawned fresh each time: spinning up a
@@ -358,17 +409,15 @@ export function stopScanWorker(): void {
   cachedWorker = null;
 }
 
-async function runScanInWorker(
-  db: Db,
-  folders: string[],
-  scanStart: Date,
-): Promise<{ indexed: number; removed: number }> {
+async function runScanInWorker(db: Db, folders: string[], scanStart: Date): Promise<ScanResult> {
   const worker = getScanWorker();
-  return await new Promise<{ indexed: number; removed: number }>((resolve, reject) => {
+  return await new Promise<ScanResult>((resolve, reject) => {
     worker.onmessage = (event: MessageEvent<ScanWorkerResponse>) => {
       const msg = event.data;
-      if (msg.type === 'done') {
-        resolve({ indexed: msg.indexed, removed: msg.removed });
+      if (msg.type === 'progress') {
+        scanStatus.update(msg.progress);
+      } else if (msg.type === 'done') {
+        resolve({ indexed: msg.indexed, removed: msg.removed, unreadable: msg.unreadable });
       } else {
         reject(new Error(msg.message));
       }
@@ -410,10 +459,15 @@ export async function scanAndIndex(
     return { indexed: 0, removed: 0, skipped: true };
   }
   scanning = true;
+  scanStatus.start();
   try {
     const scanStart = nextScanStart();
-    const { indexed, removed } = await runScanInWorker(db, folders, scanStart);
+    const { indexed, removed, unreadable } = await runScanInWorker(db, folders, scanStart);
+    scanStatus.finish(unreadable);
     return { indexed, removed, skipped: false };
+  } catch (err) {
+    scanStatus.fail(err instanceof Error ? err.message : String(err));
+    throw err;
   } finally {
     scanning = false;
     if (queuedRequest) {

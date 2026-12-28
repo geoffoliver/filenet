@@ -1,4 +1,4 @@
-import { dirname, isAbsolute, join, resolve } from 'node:path';
+import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { readdir, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { randomUUID } from 'node:crypto';
@@ -52,19 +52,20 @@ import {
   postDownloadScripts,
   sharedFiles,
 } from './schema';
+import { findUnavailableFolders, isScanning, scanAndIndex } from './indexer';
 import {
   getOrCreateSettings,
   parseSharedFolders,
   sanitizeSettings,
   updateSettings,
 } from './config';
-import { isScanning, scanAndIndex } from './indexer';
 import type { Db } from './db';
 import type { FileWatcherHandle } from './watcher';
 import type { Identity } from './identity';
 import type { SharedFile } from './schema';
 import type { UpdateManager } from './updater';
 import { dmConversationId } from './chat';
+import { scanStatus } from './scan-status';
 import { searchFiles } from './search';
 
 type SharedFileDto = {
@@ -686,6 +687,22 @@ export function createManagementFetch(deps: ManagementDeps): (req: Request) => P
           db.delete(postDownloadScripts).where(eq(postDownloadScripts.id, id)).run();
           return new Response(null, { status: 204 });
         }
+      }
+
+      if (url.pathname === '/api/index-status' && req.method === 'GET') {
+        const settingsRow = await getOrCreateSettings(db);
+        const folders = parseSharedFolders(settingsRow.sharedFolders);
+        const status = scanStatus.get();
+        const fileStats = db.select({ count: count() }).from(sharedFiles).get();
+        return Response.json({
+          ...status,
+          currentFile: status.currentFile && basename(status.currentFile),
+          indexedFiles: fileStats?.count ?? 0,
+          folderCount: folders.length,
+          // Checked now rather than remembered from the last scan, so an
+          // unplugged drive shows up right away.
+          unavailableFolders: await findUnavailableFolders(folders),
+        });
       }
 
       if (url.pathname === '/api/rescan' && req.method === 'POST') {

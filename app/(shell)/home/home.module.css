@@ -63,6 +63,12 @@
     text-[var(--text-muted)];
 }
 
+/* ── Index status ─────────────────────────────────────────────────────────── */
+
+.indexStatus {
+  @apply mt-4;
+}
+
 /* ── Active transfers ─────────────────────────────────────────────────────── */
 
 .transfersSection {

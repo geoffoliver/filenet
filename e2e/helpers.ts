@@ -276,6 +276,31 @@ export async function mockUpdateStatus(page: Page, status = UPDATE_STATUS_IDLE) 
 }
 
 /** Apply the standard "logged-in, everything loaded" mocks used by most tests. */
+export const INDEX_STATUS = {
+  scanning: false,
+  phase: 'checking',
+  filesChecked: 0,
+  filesTotal: 0,
+  filesDone: 0,
+  bytesTotal: 0,
+  bytesDone: 0,
+  currentFile: null as string | null,
+  speedBps: 0,
+  etaSeconds: null as number | null,
+  lastCompletedAt: null as string | null,
+  unreadable: 0,
+  error: null as string | null,
+  indexedFiles: 42,
+  folderCount: 1,
+  unavailableFolders: [] as string[],
+};
+
+export async function mockIndexStatus(page: Page, status: Partial<typeof INDEX_STATUS> = {}) {
+  await page.route('/api/index-status', (route) =>
+    route.fulfill({ json: { ...INDEX_STATUS, ...status } }),
+  );
+}
+
 export async function mockBaseApp(page: Page) {
   await mockSettingsConfigured(page);
   await mockStats(page);
@@ -285,4 +310,5 @@ export async function mockBaseApp(page: Page) {
   await mockConversations(page);
   await mockMe(page);
   await mockUpdateStatus(page);
+  await mockIndexStatus(page);
 }

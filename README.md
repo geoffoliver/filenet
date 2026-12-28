@@ -95,8 +95,8 @@ time or just configured as a new shared folder — won't make the rest of
 the app unresponsive. Hashing itself is further spread across a small pool
 of worker threads (sized to your CPU core count, capped at 8) so multiple
 files hash in parallel — a real win for libraries with large files, since
-hashing is normally the slowest part of indexing. `SCAN_LOG=1` is useful
-for confirming a big initial scan is actually making progress.
+hashing is normally the slowest part of indexing. The dashboard and
+Settings → Files show the progress of a scan while it runs.
 
 To build these yourself: `bun run build:binaries` (every platform) or, for
 one, `bash scripts/build-binaries.sh bun-darwin-arm64`. This requires Bun, plus
