@@ -78,10 +78,7 @@ Your settings, identity, chats, and file index are stored in one database:
 | Windows  | `%LOCALAPPDATA%\Filenet\filenet.db`                                                   |
 | Linux    | `~/.local/share/filenet/filenet.db` (or under `$XDG_DATA_HOME`, if you have that set) |
 
-Versions up to 0.2.10 kept it in a `data/` folder wherever the app was
-launched from. The first time a newer version runs, it copies the most
-recently used one to the location above and leaves the original alone. The
-location in use is printed at startup.
+The location in use is printed at startup.
 
 Configuration is via environment variables: `PORT` (UI + management API,
 default `3000`), `P2P_PORT` (default: the listening port configured in

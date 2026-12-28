@@ -9,8 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- **The standalone app is now one file per platform** — the UI, database migrations, background workers, and file watcher are all inside the executable, so there are no more `out/`, `drizzle/`, and `server/` folders to keep next to it. Updating from an older version removes them.
-- **Data lives in the platform's standard folder** — `~/Library/Application Support/Filenet`, `%LOCALAPPDATA%\Filenet`, or `~/.local/share/filenet`. It used to be a `data/` folder wherever the app was launched from, so double-clicking it and running it from a terminal could show two different setups. The first launch copies over the most recently used existing database and leaves the original alone.
+- **The standalone app is now one file per platform** — the UI, database migrations, background workers, and file watcher are all inside the executable, so there are no more `out/`, `drizzle/`, and `server/` folders to keep next to it. Updating from 0.2.10 or earlier leaves those old folders behind; they can be deleted.
+- **Data lives in the platform's standard folder** — `~/Library/Application Support/Filenet`, `%LOCALAPPDATA%\Filenet`, or `~/.local/share/filenet`. It used to be a `data/` folder wherever the app was launched from, so double-clicking it and running it from a terminal could show two different setups. **Breaking:** an existing `data/filenet.db` isn't picked up automatically; move it to the new folder, or point `DATABASE_URL` at it.
 - **File watching scales to very large libraries** — chokidar, which sets up watches one path at a time, is replaced by a single operating-system subscription per shared folder (`@parcel/watcher`). On a 35,000-file drive, chokidar wasn't ready after two minutes; this is ready immediately.
 - CI now runs every platform's executable on that platform.
 

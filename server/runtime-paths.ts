@@ -1,4 +1,4 @@
-import { existsSync, statSync } from 'node:fs';
+import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 
@@ -40,8 +40,6 @@ export function resolveWorkerPath(name: string, callerDir: string): string {
 export interface DatabasePathContext {
   compiled: boolean;
   cwd: string;
-  /** Folder containing the executable. */
-  installDir: string;
   platform?: NodeJS.Platform;
   env?: Record<string, string | undefined>;
   home?: string;
@@ -59,46 +57,14 @@ function userDataDir(
   return join(env.XDG_DATA_HOME || join(home, '.local', 'share'), 'filenet');
 }
 
-// When a database was last written. Recent writes may still be in the
-// write-ahead log, with the main file untouched. Null if there isn't one.
-function lastWritten(dbPath: string): number | null {
-  const main = statSync(dbPath, { throwIfNoEntry: false });
-  if (!main) return null;
-  const wal = statSync(`${dbPath}-wal`, { throwIfNoEntry: false });
-  return Math.max(main.mtimeMs, wal?.mtimeMs ?? 0);
-}
-
-export interface DatabaseLocation {
-  path: string;
-  /** A database from an older version that should be copied to `path` first. */
-  importFrom: string | null;
-}
-
 /**
  * Where the database lives when DATABASE_URL isn't set: the platform's
- * standard per-user data folder.
- *
- * Up to 0.2.10 it was `data/` in whatever folder the app was launched from,
- * so double-clicking it (which starts in the home folder) and running it
- * from a terminal silently used two different databases. The first launch
- * without a per-user database brings over the most recently used of those,
- * looking in all the usual places however the app was launched.
+ * standard per-user data folder, or `./data` when running from source. The
+ * launch folder must not matter for an executable: double-clicking it and
+ * running it from a terminal start it in different places.
  */
-export function defaultDatabaseLocation(context: DatabasePathContext): DatabaseLocation {
-  const { compiled, cwd, installDir } = context;
+export function defaultDatabasePath(context: DatabasePathContext): string {
   const { platform = process.platform, env = process.env, home = homedir() } = context;
-  if (!compiled) return { path: join(cwd, 'data', 'filenet.db'), importFrom: null };
-
-  const path = join(userDataDir(platform, env, home), 'filenet.db');
-  if (existsSync(path)) return { path, importFrom: null };
-
-  let newest: { path: string; written: number } | null = null;
-  for (const folder of [installDir, home, cwd]) {
-    const candidate = join(folder, 'data', 'filenet.db');
-    const written = lastWritten(candidate);
-    if (written !== null && (!newest || written > newest.written)) {
-      newest = { path: candidate, written };
-    }
-  }
-  return { path, importFrom: newest?.path ?? null };
+  if (!context.compiled) return join(context.cwd, 'data', 'filenet.db');
+  return join(userDataDir(platform, env, home), 'filenet.db');
 }

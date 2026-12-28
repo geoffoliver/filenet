@@ -6,7 +6,6 @@ import {
   readdirSync,
   renameSync,
   rmSync,
-  rmdirSync,
 } from 'node:fs';
 import { dirname, join, resolve, sep } from 'node:path';
 
@@ -225,32 +224,6 @@ export async function downloadAndStage(
   return versionDir;
 }
 
-// What releases up to 0.2.10 unpacked next to the executable. It's all
-// inside the executable now, so the swap clears these out. Nothing else in
-// the install folder is touched: `data/` may be the user's database.
-const LEGACY_ENTRIES = [
-  'out',
-  join('drizzle', 'migrations'),
-  join('server', 'scan-worker.js'),
-  join('server', 'watcher-worker.js'),
-  join('server', 'hash-worker.js'),
-];
-
-function removeLegacyFiles(installDir: string): void {
-  try {
-    for (const name of LEGACY_ENTRIES) {
-      rmSync(join(installDir, name), { recursive: true, force: true });
-    }
-    for (const name of ['drizzle', 'server']) {
-      const dir = join(installDir, name);
-      if (existsSync(dir) && readdirSync(dir).length === 0) rmdirSync(dir);
-    }
-  } catch (err) {
-    // Clutter, not a failed update.
-    console.warn('Could not remove files left over from an earlier version:', err);
-  }
-}
-
 // Runs in the *new* version's process (see runFinishUpdate), so an install
 // of any earlier version gets this version's idea of what a release holds.
 export function applyUpdateSwap(stagingDir: string, installDir: string): void {
@@ -273,8 +246,6 @@ export function applyUpdateSwap(stagingDir: string, installDir: string): void {
   if (process.platform === 'win32') copyFileSync(staged, live);
   else renameSync(staged, live);
   rmSync(old, { recursive: true, force: true });
-
-  removeLegacyFiles(installDir);
 
   // Best-effort: on Windows the staging folder still holds this process's
   // own running executable, which can't be deleted. A leftover is harmless
@@ -350,10 +321,8 @@ export async function runFinishUpdate(
   applySwap(stagingDir, installDir);
 
   const binaryName = process.platform === 'win32' ? 'filenet.exe' : 'filenet';
-  // cwd is the ORIGINAL launch directory (not installDir) so relative paths
-  // the app resolves at startup — e.g. an existing data/ folder, see runtime-paths.ts —
-  // point at the same location they did before the update, even when the
-  // app was launched from a directory other than the install dir.
+  // cwd is the ORIGINAL launch directory (not installDir) so a relative
+  // DATABASE_URL points at the same file it did before the update.
   const child = spawnImpl({
     cmd: [join(installDir, binaryName)],
     cwd: launchCwd,

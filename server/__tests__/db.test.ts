@@ -1,9 +1,9 @@
-import { afterEach, beforeEach, describe, expect, it, spyOn } from 'bun:test';
-import { dirname, join } from 'node:path';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { afterEach, describe, expect, it } from 'bun:test';
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 
-import { applyMigrations, createDb, prepareDefaultDatabase } from '../db';
+import { applyMigrations, createDb } from '../db';
 import { setEmbeddedAssets } from '../embedded-assets';
 
 describe('applyMigrations with embedded files', () => {
@@ -30,53 +30,6 @@ describe('applyMigrations with embedded files', () => {
     expect(tables).toContainEqual({ name: 'FromEmbedded' });
     db.$client.close();
     rmSync(root, { recursive: true, force: true });
-  });
-});
-
-describe('prepareDefaultDatabase', () => {
-  let root: string;
-  let importFrom: string;
-  let path: string;
-
-  beforeEach(() => {
-    root = mkdtempSync(join(tmpdir(), 'filenet-import-'));
-    importFrom = join(root, 'old', 'data', 'filenet.db');
-    path = join(root, 'new', 'Filenet', 'filenet.db');
-  });
-  afterEach(() => rmSync(root, { recursive: true, force: true }));
-
-  it('copies everything, including writes still in the log, and keeps the original', () => {
-    const old = createDb(importFrom);
-    old.$client.exec("CREATE TABLE T (v text); INSERT INTO T VALUES ('kept')");
-    expect(existsSync(`${importFrom}-wal`)).toBe(true); // not yet in the main file
-    const logSpy = spyOn(console, 'log').mockImplementation(() => {});
-
-    expect(prepareDefaultDatabase({ path, importFrom })).toBe(path);
-    logSpy.mockRestore();
-
-    const copy = createDb(path);
-    expect(copy.$client.query('SELECT v FROM T').all()).toEqual([{ v: 'kept' }]);
-    expect(old.$client.query('SELECT v FROM T').all()).toEqual([{ v: 'kept' }]);
-    copy.$client.close();
-    old.$client.close();
-    expect(existsSync(`${path}.importing`)).toBe(false);
-  });
-
-  it('keeps using the old database in place if it cannot be copied', () => {
-    mkdirSync(dirname(importFrom), { recursive: true });
-    writeFileSync(importFrom, 'not a database'.repeat(200));
-    const errorSpy = spyOn(console, 'error').mockImplementation(() => {});
-
-    expect(prepareDefaultDatabase({ path, importFrom })).toBe(importFrom);
-
-    expect(errorSpy).toHaveBeenCalled();
-    errorSpy.mockRestore();
-    expect(existsSync(path)).toBe(false);
-  });
-
-  it('does nothing when there is nothing to import', () => {
-    expect(prepareDefaultDatabase({ path, importFrom: null })).toBe(path);
-    expect(existsSync(path)).toBe(false);
   });
 });
 

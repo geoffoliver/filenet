@@ -1,5 +1,5 @@
 import { dirname, join } from 'node:path';
-import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 
 import { Database } from 'bun:sqlite';
@@ -7,59 +7,20 @@ import { drizzle } from 'drizzle-orm/bun-sqlite';
 import { migrate } from 'drizzle-orm/bun-sqlite/migrator';
 
 import * as schema from './schema';
-import {
-  type DatabaseLocation,
-  defaultDatabaseLocation,
-  isCompiledBinary,
-  resolveAssetPath,
-} from './runtime-paths';
+import { defaultDatabasePath, isCompiledBinary, resolveAssetPath } from './runtime-paths';
 import { embeddedAssetsUnder } from './embedded-assets';
 
 export type Db = ReturnType<typeof createDb>;
-
-// Brings an older version's database over to the standard location, if there
-// is one to bring, and returns the path to open. The original is left where
-// it was. If it can't be copied, keep using it in place: starting with an
-// empty database would look like losing everything.
-export function prepareDefaultDatabase({ path, importFrom }: DatabaseLocation): string {
-  if (!importFrom) return path;
-  const partial = `${path}.importing`;
-  try {
-    mkdirSync(dirname(path), { recursive: true });
-    rmSync(partial, { force: true });
-    // Not a file copy: this includes writes still in the write-ahead log.
-    const source = new Database(importFrom);
-    try {
-      source.exec('PRAGMA busy_timeout=5000;');
-      source.query('VACUUM INTO ?').run(partial);
-    } finally {
-      source.close();
-    }
-    renameSync(partial, path);
-    console.log(`Copied your existing data from ${importFrom} to ${path}`);
-    console.log('The old copy is no longer used and can be deleted.');
-    return path;
-  } catch (err) {
-    console.error(`Could not copy ${importFrom} to ${path}, using it where it is:`, err);
-    return importFrom;
-  }
-}
 
 export function createDb(path?: string): ReturnType<typeof drizzle<typeof schema>> {
   const raw =
     path ??
     process.env.DATABASE_URL ??
-    prepareDefaultDatabase(
-      defaultDatabaseLocation({
-        compiled: isCompiledBinary(import.meta.dir),
-        cwd: process.cwd(),
-        installDir: dirname(process.execPath),
-      }),
-    );
+    defaultDatabasePath({ compiled: isCompiledBinary(import.meta.dir), cwd: process.cwd() });
   const dbPath = raw.startsWith('file:') ? raw.slice(5) : raw;
   // `{ create: true }` below only creates the database file itself, not
-  // missing parent directories — without this, a fresh standalone binary
-  // (which ships with no data/ folder) fails with SQLITE_CANTOPEN on first
+  // missing parent directories — without this, a fresh install
+  // (whose data folder doesn't exist yet) fails with SQLITE_CANTOPEN on first
   // run.
   mkdirSync(dirname(dbPath), { recursive: true });
   const sqlite = new Database(dbPath, { create: true });

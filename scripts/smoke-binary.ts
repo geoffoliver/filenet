@@ -15,8 +15,6 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 
-import { Database } from 'bun:sqlite';
-
 const TIMEOUT_MS = 45_000;
 const FIXTURES = join(import.meta.dir, '..', 'server', '__tests__', 'fixtures');
 
@@ -142,20 +140,13 @@ function isType(res: Response, type: string): boolean {
   return (res.headers.get('content-type') ?? '').includes(type);
 }
 
-// An update from the folder layout releases up to 0.2.10 used, performed the
-// way those versions do it: they start the new executable with
-// --finish-update, then exit.
+// An update performed the way the running version does it: it starts the new
+// executable with --finish-update, then exits.
 async function smokeUpdate(): Promise<void> {
   const home = makeDir('update', 'home');
   const install = makeDir('update', 'install');
   const staging = makeDir('update', 'install', '.filenet-update', '9.9.9');
-  for (const dir of ['out', 'drizzle/migrations', 'server', 'data']) makeDir('update/install', dir);
-  writeFileSync(join(install, 'out', 'index.html'), 'old');
-  writeFileSync(join(install, 'server', 'scan-worker.js'), 'old');
   writeFileSync(join(install, binaryName), 'old binary');
-  const oldDb = new Database(join(install, 'data', 'filenet.db'), { create: true });
-  oldDb.exec("CREATE TABLE Marker (v text); INSERT INTO Marker VALUES ('kept')");
-  oldDb.close();
 
   const old = Bun.spawn([process.execPath, '-e', ''], { stdio: ['ignore', 'ignore', 'ignore'] });
   await old.exited;
@@ -167,11 +158,7 @@ async function smokeUpdate(): Promise<void> {
     check('update swap succeeds', (await finish.exited) === 0, finish.exitCode);
     await until('the updated app to start', isUp);
     const left = readdirSync(install).filter((name) => name !== '.filenet-update');
-    check('old packaged files are gone', left.sort().join() === ['data', binaryName].join(), left);
-    const db = new Database(databaseIn(home), { readonly: true });
-    const rows = db.query('SELECT v FROM Marker').all();
-    db.close();
-    check('existing data is carried over', rows.length === 1, rows);
+    check('only the new executable is left', left.join() === binaryName, left);
   } finally {
     stopInstalled(join(install, binaryName));
     await Bun.sleep(1000);

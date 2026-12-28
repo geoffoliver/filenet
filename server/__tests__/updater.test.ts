@@ -553,18 +553,13 @@ describe('applyUpdateSwap', () => {
 
   const binaryName = process.platform === 'win32' ? 'filenet.exe' : 'filenet';
 
-  // An install as releases up to 0.2.10 laid it out, plus a user database.
+  // An install with an unrelated file beside the executable.
   function makeInstall(): { installDir: string; stagingDir: string } {
     const installDir = mkdtempSync(join(tmpdir(), 'filenet-install-'));
     tmpDirs.push(installDir);
     const files = {
       [binaryName]: 'old-binary',
-      'out/index.html': 'old-ui',
-      'drizzle/migrations/0000_x.sql': 'old-migration',
-      'server/scan-worker.js': 'old-worker',
-      'server/watcher-worker.js': 'old-worker',
-      'server/hash-worker.js': 'old-worker',
-      'data/filenet.db': 'user-data',
+      'notes.txt': 'mine',
     };
     for (const [name, contents] of Object.entries(files)) {
       mkdirSync(dirname(join(installDir, name)), { recursive: true });
@@ -576,24 +571,17 @@ describe('applyUpdateSwap', () => {
     return { installDir, stagingDir };
   }
 
-  it('replaces the binary, clears out the old packaged files, and keeps user data', () => {
+  it('replaces the binary and touches nothing else', () => {
     const { installDir, stagingDir } = makeInstall();
 
     applyUpdateSwap(stagingDir, installDir);
 
     expect(readFileSync(join(installDir, binaryName), 'utf8')).toBe('new-binary');
-    expect(readFileSync(join(installDir, 'data', 'filenet.db'), 'utf8')).toBe('user-data');
-    expect(readdirSync(installDir).sort()).toEqual(['.filenet-update', 'data', binaryName].sort());
+    expect(readFileSync(join(installDir, 'notes.txt'), 'utf8')).toBe('mine');
+    expect(readdirSync(installDir).sort()).toEqual(
+      ['.filenet-update', binaryName, 'notes.txt'].sort(),
+    );
     expect(existsSync(stagingDir)).toBe(false);
-  });
-
-  it('leaves files it does not recognize in old packaged folders alone', () => {
-    const { installDir, stagingDir } = makeInstall();
-    writeFileSync(join(installDir, 'server', 'my-script.ts'), 'mine');
-
-    applyUpdateSwap(stagingDir, installDir);
-
-    expect(readdirSync(join(installDir, 'server'))).toEqual(['my-script.ts']);
   });
 
   it('replaces a .old binary left by a prior failed swap', () => {
@@ -613,11 +601,10 @@ describe('applyUpdateSwap', () => {
     expect(() => applyUpdateSwap(stagingDir, installDir)).toThrow(/missing required entry/i);
 
     expect(readFileSync(join(installDir, binaryName), 'utf8')).toBe('old-binary');
-    expect(existsSync(join(installDir, 'out', 'index.html'))).toBe(true);
     expect(existsSync(join(installDir, `${binaryName}.old`))).toBe(false);
   });
 
-  it('keeps the .old backup and the old packaged files if moving the new binary in fails', async () => {
+  it('keeps the .old backup if moving the new binary in fails', async () => {
     const { installDir, stagingDir } = makeInstall();
     const realRenameSync = fs.renameSync;
     let renames = 0;
@@ -636,33 +623,25 @@ describe('applyUpdateSwap', () => {
     }
 
     expect(readFileSync(join(installDir, `${binaryName}.old`), 'utf8')).toBe('old-binary');
-    expect(existsSync(join(installDir, 'out', 'index.html'))).toBe(true);
   });
 
-  it.each(['.filenet-update', 'out'])(
-    'still succeeds when %s cannot be deleted',
-    async (undeletable) => {
-      const { installDir, stagingDir } = makeInstall();
-      const realRmSync = fs.rmSync;
-      await mock.module('node:fs', () => ({
-        ...fs,
-        rmSync: (path: fs.PathLike, options?: fs.RmOptions) => {
-          if (String(path).startsWith(join(installDir, undeletable))) {
-            throw new Error('simulated EBUSY');
-          }
-          return realRmSync(path, options);
-        },
-      }));
-      const warnSpy = spyOn(console, 'warn').mockImplementation(() => {});
-      try {
-        expect(() => applyUpdateSwap(stagingDir, installDir)).not.toThrow();
-      } finally {
-        warnSpy.mockRestore();
-        mock.restore();
-      }
-      expect(readFileSync(join(installDir, binaryName), 'utf8')).toBe('new-binary');
-    },
-  );
+  it('still succeeds when the staging folder cannot be deleted', async () => {
+    const { installDir, stagingDir } = makeInstall();
+    const realRmSync = fs.rmSync;
+    await mock.module('node:fs', () => ({
+      ...fs,
+      rmSync: (path: fs.PathLike, options?: fs.RmOptions) => {
+        if (path === stagingDir) throw new Error('simulated EBUSY');
+        return realRmSync(path, options);
+      },
+    }));
+    try {
+      expect(() => applyUpdateSwap(stagingDir, installDir)).not.toThrow();
+    } finally {
+      mock.restore();
+    }
+    expect(readFileSync(join(installDir, binaryName), 'utf8')).toBe('new-binary');
+  });
 
   it('on win32, copies the staged binary, which may be the running process image', () => {
     const { installDir, stagingDir } = makeInstall();

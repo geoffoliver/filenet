@@ -10,8 +10,8 @@ The "standalone executable" ships as a folder (`filenet`, `out/`, `drizzle/`, `s
 - **Native watcher.** Replace chokidar with the `@parcel/watcher` native bindings (FSEvents / inotify / ReadDirectoryChangesW).
 - **Startup scan stays.** Walking 34k files took 1.8s, so a saved change history is not worth its complexity, and it would miss edits made while a drive was attached to another computer.
 - **External drives.** If a shared folder disappears, keep its index rows. When it returns, re-subscribe and rescan. If the OS reports lost events, do the same.
-- **Data location.** `DATABASE_URL` wins, then the per-user folder: `~/Library/Application Support/Filenet`, `%LOCALAPPDATA%\Filenet`, or `${XDG_DATA_HOME:-~/.local/share}/filenet`. On first launch without a database there, copy in the most recently written `data/filenet.db` found beside the executable, in the home folder, or in the launch folder, leaving the original in place. Older versions used the launch folder alone, so double-clicking and running from a terminal gave two different databases. New installs start in the per-user folder. Running from source still uses `./data`.
-- **Updater.** The new executable performs the swap (`--finish-update`), so existing installs can update directly. After swapping it removes the old packaged files (`out/`, `drizzle/migrations/`, three `server/*-worker.js`), and nothing else.
+- **Data location.** `DATABASE_URL` wins, then the per-user folder: `~/Library/Application Support/Filenet`, `%LOCALAPPDATA%\Filenet`, or `${XDG_DATA_HOME:-~/.local/share}/filenet`. Older versions used the launch folder, so double-clicking and running from a terminal gave two different databases. Running from source still uses `./data`. Databases from older versions are not imported (no users to migrate).
+- **Updater.** The new executable performs the swap (`--finish-update`), so existing installs can update directly. Folders left by the old layout are not cleaned up.
 - **Proof.** CI launches the lone executable on macOS arm64/x64, Linux x64/arm64, and Windows x64.
 
 ## Approaches considered

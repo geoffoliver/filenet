@@ -1,11 +1,10 @@
-import { afterEach, beforeEach, describe, expect, it } from 'bun:test';
-import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { afterEach, describe, expect, it } from 'bun:test';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 
 import {
-  type DatabasePathContext,
-  defaultDatabaseLocation,
+  defaultDatabasePath,
   isCompiledBinary,
   resolveAssetPath,
   resolveWorkerPath,
@@ -19,92 +18,30 @@ describe('resolveAssetPath', () => {
   });
 });
 
-describe('defaultDatabaseLocation', () => {
-  let root: string;
-  let context: DatabasePathContext;
+describe('defaultDatabasePath', () => {
+  const home = join('/home', 'geoff');
+  const pathFor = (platform: NodeJS.Platform, env = {}, cwd = '/anywhere') =>
+    defaultDatabasePath({ compiled: true, cwd, home, platform, env });
 
-  beforeEach(() => {
-    root = mkdtempSync(join(tmpdir(), 'filenet-dbpath-'));
-    context = {
-      compiled: true,
-      cwd: join(root, 'launch'),
-      installDir: join(root, 'install'),
-      home: join(root, 'home'),
-      platform: 'darwin',
-      env: {},
-    };
-  });
-
-  afterEach(() => rmSync(root, { recursive: true, force: true }));
-
-  function makeDb(dir: string, name: string, writtenAt: number): string {
-    mkdirSync(dir, { recursive: true });
-    const path = join(dir, name);
-    writeFileSync(path, '');
-    utimesSync(path, writtenAt, writtenAt);
-    return path;
-  }
-
-  const userPath = () =>
-    join(context.home ?? '', 'Library', 'Application Support', 'Filenet', 'filenet.db');
-
-  it('uses ./data when running from source, whatever else exists', () => {
-    makeDb(join(context.installDir, 'data'), 'filenet.db', 2000);
-    expect(defaultDatabaseLocation({ ...context, compiled: false })).toEqual({
-      path: join(context.cwd, 'data', 'filenet.db'),
-      importFrom: null,
-    });
+  it('uses ./data when running from source', () => {
+    expect(defaultDatabasePath({ compiled: false, cwd: '/repo', home })).toBe(
+      join('/repo', 'data', 'filenet.db'),
+    );
   });
 
   it('uses the standard per-user folder on each platform', () => {
-    const { home = '' } = context;
-    const pathFor = (platform: NodeJS.Platform, env = {}) =>
-      defaultDatabaseLocation({ ...context, platform, env }).path;
-
-    expect(pathFor('darwin')).toBe(userPath());
-    expect(pathFor('linux')).toBe(join(home, '.local', 'share', 'filenet', 'filenet.db'));
+    const inHome = (...parts: string[]) => join(home, ...parts, 'filenet.db');
+    expect(pathFor('darwin')).toBe(inHome('Library', 'Application Support', 'Filenet'));
+    expect(pathFor('linux')).toBe(inHome('.local', 'share', 'filenet'));
     expect(pathFor('linux', { XDG_DATA_HOME: '/xdg' })).toBe(join('/xdg', 'filenet', 'filenet.db'));
-    expect(pathFor('win32')).toBe(join(home, 'AppData', 'Local', 'Filenet', 'filenet.db'));
+    expect(pathFor('win32')).toBe(inHome('AppData', 'Local', 'Filenet'));
     expect(pathFor('win32', { LOCALAPPDATA: '/local' })).toBe(
       join('/local', 'Filenet', 'filenet.db'),
     );
   });
 
-  it('imports nothing for a brand new install', () => {
-    expect(defaultDatabaseLocation(context).importFrom).toBeNull();
-  });
-
-  it('imports the most recently used old database however the app is launched', () => {
-    const { home = '', installDir } = context;
-    makeDb(join(installDir, 'data'), 'filenet.db', 1000);
-    const real = makeDb(join(home, 'data'), 'filenet.db', 2000);
-
-    for (const cwd of [home, installDir, '/']) {
-      expect(defaultDatabaseLocation({ ...context, cwd })).toEqual({
-        path: userPath(),
-        importFrom: real,
-      });
-    }
-  });
-
-  it('counts writes that are still in the write-ahead log', () => {
-    const { home = '', installDir } = context;
-    const beside = makeDb(join(installDir, 'data'), 'filenet.db', 1000);
-    makeDb(join(installDir, 'data'), 'filenet.db-wal', 3000);
-    makeDb(join(home, 'data'), 'filenet.db', 2000);
-
-    expect(defaultDatabaseLocation(context).importFrom).toBe(beside);
-  });
-
-  it('finds an old database in the launch folder', () => {
-    const path = makeDb(join(context.cwd, 'data'), 'filenet.db', 1000);
-    expect(defaultDatabaseLocation(context).importFrom).toBe(path);
-  });
-
-  it('never imports over an existing per-user database', () => {
-    makeDb(join(context.cwd, 'data'), 'filenet.db', 5000);
-    makeDb(join(userPath(), '..'), 'filenet.db', 1000);
-    expect(defaultDatabaseLocation(context)).toEqual({ path: userPath(), importFrom: null });
+  it('does not depend on the folder the app was launched from', () => {
+    expect(pathFor('darwin', {}, home)).toBe(pathFor('darwin', {}, '/'));
   });
 });
 
