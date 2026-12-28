@@ -1,9 +1,9 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, spyOn } from 'bun:test';
-import { appendFile, mkdir, mkdtemp, rename, rm, symlink, writeFile } from 'node:fs/promises';
+import { appendFile, mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
+import { renameSync, unlinkSync } from 'node:fs';
 import { eq } from 'drizzle-orm';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { unlinkSync } from 'fs';
 
 import { type Db, applyMigrations, createDb } from '../db';
 import {
@@ -302,7 +302,7 @@ describe('runFileWatcherInProcess — folders and bulk changes', () => {
     await writeFile(join(outside, 'disc 1', 'track.txt'), 'track');
     handle = await startWatcher([dir]);
 
-    await rename(outside, join(dir, 'album'));
+    renameSync(outside, join(dir, 'album'));
 
     await waitFor(() => findFile(join(dir, 'album', 'cover.txt')) !== null);
     await waitFor(() => findFile(join(dir, 'album', 'disc 1', 'track.txt')) !== null);
@@ -319,7 +319,7 @@ describe('runFileWatcherInProcess — folders and bulk changes', () => {
     await writeFile(sibling, 'other track');
     await waitFor(() => findFile(inside) !== null && findFile(sibling) !== null);
 
-    await rename(join(dir, 'album'), join(tmpDir, 'move-out-destination'));
+    renameSync(join(dir, 'album'), join(tmpDir, 'move-out-destination'));
 
     await waitFor(() => findFile(inside) === null);
     expect(findFile(sibling)).not.toBeNull();
@@ -383,11 +383,11 @@ describe('runFileWatcherInProcess — unavailable folders', () => {
     await waitFor(() => findFile(path) !== null);
     expect(rescans).toBe(0);
 
-    await rename(dir, elsewhere);
+    renameSync(dir, elsewhere);
     await Bun.sleep(400); // well past the 50ms delete grace period
     expect(findFile(path)).not.toBeNull();
 
-    await rename(elsewhere, dir);
+    renameSync(elsewhere, dir);
     await waitFor(() => rescans === 1);
 
     const later = join(dir, 'later.txt');
@@ -554,4 +554,24 @@ describe('startFileWatcher (worker-based)', () => {
     await Bun.sleep(300);
     expect(findFile(path)).toBeNull();
   });
+
+  // Regression: with the native addon loaded inside the worker, terminating
+  // it crashed the whole process a moment later.
+  it('survives being started and stopped repeatedly while files change', async () => {
+    const dir = join(tmpDir, 'worker-restarts');
+    await mkdir(dir);
+    for (let round = 0; round < 10; round++) {
+      const h = startFileWatcher(db.$client.filename, [dir], FAST_OPTIONS);
+      await Bun.sleep(150);
+      for (let i = 0; i < 20; i++) await writeFile(join(dir, `${i}.txt`), `${round}`);
+      h.stop();
+    }
+    await Bun.sleep(500);
+
+    handle = startFileWatcher(db.$client.filename, [dir], FAST_OPTIONS);
+    await Bun.sleep(500);
+    const path = join(dir, 'after-restarts.txt');
+    await writeFile(path, 'content');
+    await waitFor(() => findFile(path) !== null, 3000);
+  }, 15_000);
 });

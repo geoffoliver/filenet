@@ -375,7 +375,8 @@ export function runFileWatcherInProcess(
 // The entry point used in production: runs runFileWatcherInProcess inside
 // watcher-worker.ts on its own thread, so indexing changed files never
 // competes with the HTTP server. Takes a database path rather than an open
-// Db because a worker can't share the caller's connection.
+// Db because a worker can't share the caller's connection. The native
+// subscriptions are made here on the worker's behalf (see watcher-worker.ts).
 export function startFileWatcher(
   dbPath: string,
   folders: string[],
@@ -383,24 +384,59 @@ export function startFileWatcher(
   onRescanNeeded?: () => void,
 ): FileWatcherHandle {
   const worker = new Worker(resolveWorkerPath('watcher-worker', import.meta.dir));
+  const subscriptions = new Map<number, Unsubscribe>();
+  let stopped = false;
+
+  function send(message: WatcherWorkerMessage): void {
+    if (!stopped) worker.postMessage(message);
+  }
+
+  async function subscribeForWorker(id: number, dir: string): Promise<void> {
+    try {
+      const unsubscribe = await nativeSubscribe(dir, (err, events) => {
+        send({ type: 'events', id, error: err?.message, events: events ?? [] });
+      });
+      if (stopped) {
+        await unsubscribe();
+        return;
+      }
+      subscriptions.set(id, unsubscribe);
+      send({ type: 'subscribed', id });
+    } catch (err) {
+      send({ type: 'subscribed', id, error: (err as Error).message });
+    }
+  }
+
+  function unsubscribeForWorker(id: number): void {
+    const unsubscribe = subscriptions.get(id);
+    subscriptions.delete(id);
+    unsubscribe?.().catch(() => {}); // already gone along with the folder
+  }
+
+  function unsubscribeAll(): void {
+    for (const id of [...subscriptions.keys()]) unsubscribeForWorker(id);
+  }
+
   worker.onmessage = (event: MessageEvent<WatcherWorkerResponse>) => {
-    if (event.data.type === 'rescan-needed') onRescanNeeded?.();
+    const msg = event.data;
+    if (stopped) return;
+    if (msg.type === 'rescan-needed') onRescanNeeded?.();
+    else if (msg.type === 'subscribe') void subscribeForWorker(msg.id, msg.dir);
+    else unsubscribeForWorker(msg.id);
   };
   worker.onerror = (event: ErrorEvent) => {
     console.error('File watcher stopped unexpectedly:', event.message);
+    unsubscribeAll();
   };
-  const init: WatcherWorkerMessage = { type: 'init', dbPath, folders, options };
-  worker.postMessage(init);
+  send({ type: 'init', dbPath, folders, options });
 
   return {
     stop: () => {
-      const stop: WatcherWorkerMessage = { type: 'stop' };
-      worker.postMessage(stop);
+      send({ type: 'stop' });
+      stopped = true;
       worker.terminate();
+      unsubscribeAll();
     },
-    syncFolders: (folders: string[]) => {
-      const sync: WatcherWorkerMessage = { type: 'sync', folders };
-      worker.postMessage(sync);
-    },
+    syncFolders: (folders: string[]) => send({ type: 'sync', folders }),
   };
 }

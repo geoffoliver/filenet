@@ -93,6 +93,8 @@ The application will let users write scripts that can run after a download has c
 - UI files and migrations are embedded through `server/binary-entry.generated.ts` (generated, gitignored) and `server/embedded-assets.ts`. Don't assume anything exists on disk next to the executable.
 - New `new Worker(...)` scripts must be added as entry points in `build-binaries.sh` and resolved with `resolveWorkerPath`. Bun embeds them as `<name>.js` relative to the entry points' common folder.
 - The updater's file swap runs in the _new_ version's process, so new releases can change the install layout. Archive names can't change: installed versions look for `filenet-bun-<platform>.zip`.
+- Never load the native watcher addon inside a worker: terminating the worker later crashes the process. `startFileWatcher` subscribes on the main thread and forwards events to the worker.
+- Before pushing, run the whole test suite in one process (`bun run test`) like CI does; test files share module mocks, so running them in groups hides clashes.
 - Don't use Bun's recursive `fs.watch`: it dropped most events in a burst of 5,000 new files (Bun 1.3.14, macOS).
 
 # Coding Rules
