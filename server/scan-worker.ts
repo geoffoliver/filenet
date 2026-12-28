@@ -8,10 +8,9 @@ import { createDb } from './db';
 // Runs the actual scanAndIndex work (see server/indexer.ts) on a thread
 // separate from the one serving the HTTP/UI, so a scan over a large shared
 // library no longer makes the whole app unresponsive while it runs. File
-// hashing — the part of a scan that dominates for large files — is further
-// spread across a small pool of hash-worker threads (server/hash-pool.ts)
-// so multiple files hash concurrently across cores instead of one at a
-// time on this thread.
+// hashing — the part of a scan that dominates for large files — happens on a
+// small pool of hash-worker threads (server/hash-pool.ts), so files on
+// separate drives are read side by side.
 
 const PROGRESS_LOG_INTERVAL = 500;
 // How often progress is passed on for display. Files finish far faster than
@@ -21,13 +20,10 @@ const PROGRESS_REPORT_MS = 500;
 // set SCAN_LOG=1 when starting the server to see scan progress in the logs.
 const scanLogEnabled = !!process.env.SCAN_LOG;
 
-// Leaves at least one core for the main thread (HTTP/UI) and this worker's
-// own directory-walk/metadata/DB-write orchestration. Capped rather than
-// using every available core: I/O bandwidth to a single disk becomes the
-// bottleneck well before very high hash-worker counts would help further,
-// and each additional worker is a whole OS thread plus its own ~2 MB
-// bundle load.
-const HASH_POOL_SIZE = Math.max(1, Math.min(8, cpus().length - 1));
+// Each drive is read one file at a time (see per-drive.ts), so this is how
+// many drives can be read side by side. One core hashes far faster than a
+// disk can read.
+const HASH_POOL_SIZE = Math.max(1, Math.min(4, cpus().length - 1));
 
 // Reused across scans for the same reason server/indexer.ts caches the
 // scan worker itself: spinning up fresh worker threads on every scan
@@ -60,7 +56,6 @@ self.onmessage = async (event: MessageEvent<ScanWorkerRequest>) => {
     }
     const { indexed, removed, unreadable } = await performScan(db, folders, scanStart, {
       hashFn: pool.hash,
-      concurrency: pool.size,
       onProgress: (progress) => {
         latest = progress;
         if (scanLogEnabled && progress.filesDone >= logged + PROGRESS_LOG_INTERVAL) {

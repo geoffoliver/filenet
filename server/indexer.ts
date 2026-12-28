@@ -10,6 +10,7 @@ import { type ScanProgress, scanStatus } from './scan-status';
 import type { Db } from './db';
 import type { SharedFile } from './schema';
 import { extractMetadata } from './metadata';
+import { forEachPerDrive } from './per-drive';
 import { hashFile } from './hash';
 import { resolveWorkerPath } from './runtime-paths';
 import { sharedFiles } from './schema';
@@ -64,7 +65,7 @@ async function touchIfUnchanged(
   db: Db,
   path: string,
   lastSeenAt: Date,
-): Promise<{ row: SharedFile | null; size: bigint; fileModifiedAt: Date }> {
+): Promise<{ row: SharedFile | null; size: bigint; fileModifiedAt: Date; drive: number }> {
   const s = await lstat(path, { bigint: true });
   if (!s.isFile()) {
     const err = new Error(`not a regular file: ${path}`) as NodeJS.ErrnoException;
@@ -85,7 +86,7 @@ async function touchIfUnchanged(
     )
     .returning()
     .all();
-  return { row, size, fileModifiedAt };
+  return { row, size, fileModifiedAt, drive: Number(s.dev) };
 }
 
 export async function indexFile(
@@ -228,16 +229,11 @@ export interface ScanResult {
 export interface PerformScanOptions {
   onProgress?: (progress: ScanProgress) => void;
   // Injected by scan-worker.ts as a hash-worker-pool-backed hasher (see
-  // server/hash-pool.ts) so hashing many large files runs concurrently
-  // across cores instead of one at a time on this thread. Defaults to the
-  // plain in-thread hashFile, matching the pre-pool behavior every existing
-  // caller (including every test) already expects.
+  // server/hash-pool.ts), so hashing happens off this thread and separate
+  // drives can be read side by side. Defaults to the in-thread hashFile.
   hashFn?: HashFn;
-  // How many indexFile calls (each starting with a hashFn call) may be in
-  // flight at once. Should match the hash pool's size when hashFn is
-  // pooled — concurrency beyond the pool size just queues extra requests
-  // on already-busy workers with no added parallelism. Defaults to 1
-  // (fully sequential), matching pre-concurrency behavior.
+  // How many files to read at once from each drive (see per-drive.ts).
+  // Defaults to 1, which is what real scans use.
   concurrency?: number;
 }
 
@@ -256,17 +252,13 @@ export async function performScan(
   options: PerformScanOptions = {},
 ): Promise<ScanResult> {
   const { onProgress, hashFn = hashFile, concurrency: requestedConcurrency = 1 } = options;
-  // Guard against 0/negative/NaN/Infinity: the loop below only throttles
-  // dispatch when inFlight.size >= concurrency, so a non-finite or
-  // non-positive value would never trigger that check and let inFlight
-  // grow unbounded for the whole folder walk.
   const concurrency = Number.isFinite(requestedConcurrency)
     ? Math.max(1, Math.floor(requestedConcurrency))
     : 1;
   const seen = new Set<string>();
   let indexed = 0;
   const inaccessibleRoots: string[] = [];
-  const toRead: { path: string; size: number }[] = [];
+  const toRead: { path: string; size: number; drive: number }[] = [];
   const progress: ScanProgress = {
     phase: 'checking',
     filesChecked: 0,
@@ -298,9 +290,9 @@ export async function performScan(
         if (seen.has(path)) continue;
         seen.add(path);
         try {
-          const { row, size } = await touchIfUnchanged(db, path, scanStart);
+          const { row, size, drive } = await touchIfUnchanged(db, path, scanStart);
           if (row) indexed++;
-          else toRead.push({ path, size: Number(size) });
+          else toRead.push({ path, size: Number(size), drive });
         } catch (err) {
           skipUnreadable(path, err);
         }
@@ -328,45 +320,28 @@ export async function performScan(
     report();
   }
 
-  // Each of these takes the next file until there are none left, or until
-  // any of them hits an unexpected error.
-  let next = 0;
-  let failed = false;
-  async function readFiles(): Promise<void> {
-    while (!failed && next < toRead.length) {
-      const { path, size } = toRead[next++];
-      inFlight.set(path, 0);
-      progress.currentFile = path;
-      report();
-      try {
-        await indexFile(db, path, scanStart, (p) =>
-          hashFn(p, (bytesRead) => {
-            // A file still being written to can outgrow the size it had.
-            inFlight.set(path, Math.min(bytesRead, size));
-            updateBytes();
-          }),
-        );
-        indexed++;
-      } catch (err) {
-        try {
-          skipUnreadable(path, err);
-        } catch (fatal) {
-          failed = true;
-          throw fatal;
-        }
-      } finally {
-        inFlight.delete(path);
-        finishedBytes += size;
-        progress.filesDone++;
-        updateBytes();
-      }
+  await forEachPerDrive(toRead, concurrency, async ({ path, size }) => {
+    inFlight.set(path, 0);
+    progress.currentFile = path;
+    report();
+    try {
+      await indexFile(db, path, scanStart, (p) =>
+        hashFn(p, (bytesRead) => {
+          // A file still being written to can outgrow the size it had.
+          inFlight.set(path, Math.min(bytesRead, size));
+          updateBytes();
+        }),
+      );
+      indexed++;
+    } catch (err) {
+      skipUnreadable(path, err);
+    } finally {
+      inFlight.delete(path);
+      finishedBytes += size;
+      progress.filesDone++;
+      updateBytes();
     }
-  }
-  const readers = Array.from({ length: Math.min(concurrency, toRead.length) }, readFiles);
-  // Let whatever is mid-file finish before reporting a failure.
-  const outcomes = await Promise.allSettled(readers);
-  const failure = outcomes.find((outcome) => outcome.status === 'rejected');
-  if (failure) throw failure.reason;
+  });
 
   const removed = await removeStaleEntries(db, scanStart, inaccessibleRoots);
   const unreadable = inaccessibleRoots.filter((path) => !folders.includes(path)).length;

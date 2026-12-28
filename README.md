@@ -92,10 +92,9 @@ Scanning your shared folders (hashing every file, extracting metadata) and
 watching them for changes both run on separate background threads from the
 UI/API server, so a large library — whether being indexed for the first
 time or just configured as a new shared folder — won't make the rest of
-the app unresponsive. Hashing itself is further spread across a small pool
-of worker threads (sized to your CPU core count, capped at 8) so multiple
-files hash in parallel — a real win for libraries with large files, since
-hashing is normally the slowest part of indexing. The dashboard and
+the app unresponsive. Each drive is read one file at a time, which is
+fastest for spinning disks; shared folders on separate drives are read side
+by side. The dashboard and
 Settings → Files show the progress of a scan while it runs.
 
 To build these yourself: `bun run build:binaries` (every platform) or, for

@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Faster scans on hard drives** — new files are now read one at a time from each drive instead of eight at once, which made spinning disks waste time moving between files. Folders on separate drives are still read side by side.
 - **Scans check everything before reading anything** — unchanged files are confirmed in one quick pass first, instead of waiting in line behind large new ones.
 
 ## [0.3.0] - 2026-12-28
