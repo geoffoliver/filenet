@@ -327,6 +327,8 @@ export async function runFinishUpdate(
     cmd: [join(installDir, binaryName)],
     cwd: launchCwd,
     stdio: ['ignore', 'ignore', 'ignore'],
+    // Without this, Windows ends the new process along with this one.
+    detached: true,
   });
   child.unref();
   exitImpl(0);
@@ -595,6 +597,8 @@ export function createUpdateManager(opts: UpdateManagerOptions): UpdateManager {
         // will delete would break that cleanup.
         cwd: opts.installDir,
         stdio: ['ignore', 'ignore', 'ignore'],
+        // Without this, Windows ends the new process along with this one.
+        detached: true,
       });
       child.unref();
       // exitImpl is process.exit by default, which terminates the process

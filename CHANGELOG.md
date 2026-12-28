@@ -21,6 +21,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - **Unplugging a drive with the watcher on could remove its files from the index** — they're now kept, and the folder is rescanned when the drive returns.
+- **"Restart to update" never came back up on Windows** — Windows ended the new version along with the old process that started it.
 
 ### Security
 

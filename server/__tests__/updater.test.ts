@@ -723,6 +723,7 @@ describe('runFinishUpdate', () => {
   it('waits for the old pid, swaps files, spawns the new binary with launchCwd, and exits', async () => {
     const calls: string[] = [];
     const spawnCwds: (string | undefined)[] = [];
+    const detached: (boolean | undefined)[] = [];
     const fakeChild = { unref: () => calls.push('unref') };
     await runFinishUpdate(1234, '/staging', '/install', '/launch/cwd', {
       waitForExit: async (pid) => {
@@ -731,7 +732,8 @@ describe('runFinishUpdate', () => {
       applySwap: (staging, install) => {
         calls.push(`swap:${staging}:${install}`);
       },
-      spawnImpl: ((opts: { cmd: string[]; cwd?: string }) => {
+      spawnImpl: ((opts: { cmd: string[]; cwd?: string; detached?: boolean }) => {
+        detached.push(opts.detached);
         calls.push(`spawn:${opts.cmd.join(',')}`);
         spawnCwds.push(opts.cwd);
         return fakeChild;
@@ -747,6 +749,7 @@ describe('runFinishUpdate', () => {
       'exit:0',
     ]);
     expect(spawnCwds).toEqual(['/launch/cwd']);
+    expect(detached).toEqual([true]); // or Windows ends it when this process exits
   });
 });
 
@@ -1169,7 +1172,8 @@ describe('createUpdateManager', () => {
       await manager.applyAndRestart();
 
       expect(spawnCalls).toHaveLength(1);
-      const spawnOpts = spawnCalls[0] as { cmd: string[]; cwd?: string };
+      const spawnOpts = spawnCalls[0] as { cmd: string[]; cwd?: string; detached?: boolean };
+      expect(spawnOpts.detached).toBe(true); // or Windows ends it when this process exits
       const cmd = spawnOpts.cmd;
       expect(cmd[1]).toBe('--finish-update');
       expect(cmd[2]).toBe(String(process.pid));
