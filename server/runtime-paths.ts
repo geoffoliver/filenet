@@ -26,15 +26,14 @@ export function isCompiledBinary(callerDir: string): boolean {
  *
  * - From source: `server/<name>.ts`, next to this module.
  * - Compiled: each worker is an extra entry point embedded in the executable
- *   (see scripts/build-binaries.sh). Bun names it after its *output* —
- *   `.js`, not `.ts` — relative to the entry points' common folder, which is
- *   `server/`, so it sits directly beside the caller. Asking for `.ts` or
- *   `server/<name>.js` fails with ModuleNotFound.
+ *   (see scripts/build-binaries.sh). Bun looks up a `./` path among those,
+ *   relative to the entry points' common folder (`server/`), and swaps in
+ *   the compiled extension. Absolute paths inside the executable are not
+ *   portable: `B:\~BUN\root\<name>.js` fails with ENOENT on Windows.
  */
 export function resolveWorkerPath(name: string, callerDir: string): string {
   const source = join(callerDir, `${name}.ts`);
-  if (existsSync(source)) return source;
-  return join(callerDir, `${name}.js`);
+  return existsSync(source) ? source : `./${name}.ts`;
 }
 
 export interface DatabasePathContext {

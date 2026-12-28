@@ -91,9 +91,8 @@ describe('resolveWorkerPath', () => {
     expect(resolved).toBe(join(serverDir, 'scan-worker.ts'));
   });
 
-  it('resolves to the embedded .js sibling when the .ts source does not exist', () => {
-    const embeddedDir = join('/$bunfs', 'root');
-    expect(resolveWorkerPath('scan-worker', embeddedDir)).toBe(join(embeddedDir, 'scan-worker.js'));
+  it('resolves to the embedded entry point when the source does not exist', () => {
+    expect(resolveWorkerPath('scan-worker', join('/$bunfs', 'root'))).toBe('./scan-worker.ts');
   });
 
   it('resolves a differently-named worker independently', () => {

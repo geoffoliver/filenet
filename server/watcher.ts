@@ -425,7 +425,10 @@ export function startFileWatcher(
     else unsubscribeForWorker(msg.id);
   };
   worker.onerror = (event: ErrorEvent) => {
+    // The worker is dead, and posting to it would throw into whoever called
+    // syncFolders. Everything else, including scanning, works without it.
     console.error('File watcher stopped unexpectedly:', event.message);
+    stopped = true;
     unsubscribeAll();
   };
   send({ type: 'init', dbPath, folders, options });

@@ -555,6 +555,17 @@ describe('startFileWatcher (worker-based)', () => {
     expect(findFile(path)).toBeNull();
   });
 
+  it('does not throw at callers after the worker has crashed', async () => {
+    const errorSpy = spyOn(console, 'error').mockImplementation(() => {});
+    // A folder can't be opened as a database, so the worker dies on startup.
+    handle = startFileWatcher(tmpDir, [], FAST_OPTIONS);
+    await waitFor(() => errorSpy.mock.calls.length > 0, 3000);
+    await Bun.sleep(100);
+
+    expect(() => handle?.syncFolders([tmpDir])).not.toThrow();
+    errorSpy.mockRestore();
+  });
+
   // Regression: with the native addon loaded inside the worker, terminating
   // it crashed the whole process a moment later.
   it('survives being started and stopped repeatedly while files change', async () => {
