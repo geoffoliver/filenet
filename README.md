@@ -141,7 +141,8 @@ Filenet requires a manually forwarded port — there is no automatic NAT travers
 
 All peer-to-peer communication is encrypted at the application layer:
 
-- **Key exchange**: X25519 ECDH, with both sides signing via their Ed25519 identity key — neither side can be impersonated
+- **Key exchange**: X25519 ECDH, with both sides signing the entire exchange (including the temporary keys) via their Ed25519 identity key, so a third party can't insert itself into the connection undetected
+- **Known friends**: once a friend is accepted, Filenet refuses to connect if a different identity answers at their address. The first connection to a new friend trusts whoever answers, so if you need certainty, compare node IDs over another channel. If a friend reinstalls and gets a new identity, remove them and add them again
 - **Session encryption**: AES-256-GCM with a unique key and random IV per message — covers chat, search, friend requests, and file chunks
 - **Identity**: your node ID is the SHA-256 of your public key, so it's cryptographically bound to your keypair
 

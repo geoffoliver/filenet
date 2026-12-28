@@ -24,6 +24,35 @@ function verifyNodeId(nodeId: string, publicKeyBase64: string): void {
   if (nodeId !== expected) throw new Error('nodeId does not match public key');
 }
 
+type HandshakeRole = 'initiator' | 'receiver';
+
+/**
+ * The bytes each side signs to prove its identity. Covers every handshake field, most importantly
+ * both ephemeral keys: signing only the nonces would let an on-path attacker substitute its own
+ * ephemeral keys and read the session. The role stops one side's signature being reflected back
+ * as the other's. JSON-encoding an array of strings keeps field boundaries unambiguous.
+ */
+function handshakeTranscript(
+  role: HandshakeRole,
+  hello: HelloMessage,
+  ack: Omit<HelloAckMessage, 'signature'>,
+): Buffer {
+  return Buffer.from(
+    JSON.stringify([
+      'filenet-handshake-v2',
+      role,
+      hello.nodeId,
+      hello.publicKey,
+      hello.ephemeralKey,
+      hello.nonce,
+      ack.nodeId,
+      ack.publicKey,
+      ack.ephemeralKey,
+      ack.nonce,
+    ]),
+  );
+}
+
 export function createHello(identity: Identity, ephemeral: EphemeralKeypair): HelloMessage {
   return {
     type: 'hello',
@@ -39,19 +68,15 @@ export function createHelloAck(
   hello: HelloMessage,
 ): { ack: HelloAckMessage; ephemeral: EphemeralKeypair } {
   const ephemeral = generateEphemeralKeypair();
-  const nonce = crypto.randomBytes(32).toString('base64');
-  const sigData = Buffer.concat([Buffer.from(hello.nonce, 'base64'), Buffer.from(nonce, 'base64')]);
-  return {
-    ack: {
-      type: 'hello-ack',
-      nodeId: identity.nodeId,
-      publicKey: identity.publicKey.toString('base64'),
-      ephemeralKey: ephemeral.publicKey.toString('base64'),
-      nonce,
-      signature: sign(sigData, identity.privateKey).toString('base64'),
-    },
-    ephemeral,
+  const unsigned: Omit<HelloAckMessage, 'signature'> = {
+    type: 'hello-ack',
+    nodeId: identity.nodeId,
+    publicKey: identity.publicKey.toString('base64'),
+    ephemeralKey: ephemeral.publicKey.toString('base64'),
+    nonce: crypto.randomBytes(32).toString('base64'),
   };
+  const signature = sign(handshakeTranscript('receiver', hello, unsigned), identity.privateKey);
+  return { ack: { ...unsigned, signature: signature.toString('base64') }, ephemeral };
 }
 
 export function processHelloAck(
@@ -63,13 +88,11 @@ export function processHelloAck(
   verifyNodeId(ack.nodeId, ack.publicKey);
 
   const receiverPubKey = Buffer.from(ack.publicKey, 'base64');
-  const sigData = Buffer.concat([
-    Buffer.from(hello.nonce, 'base64'),
-    Buffer.from(ack.nonce, 'base64'),
-  ]);
-
-  if (!verify(sigData, Buffer.from(ack.signature, 'base64'), receiverPubKey)) {
-    throw new Error('Invalid hello-ack signature');
+  const receiverTranscript = handshakeTranscript('receiver', hello, ack);
+  if (!verify(receiverTranscript, Buffer.from(ack.signature, 'base64'), receiverPubKey)) {
+    throw new Error(
+      'Invalid hello-ack signature (the peer may be running an older Filenet version)',
+    );
   }
 
   const salt = Buffer.concat([
@@ -84,7 +107,9 @@ export function processHelloAck(
 
   const readyPayload: InnerMessage = {
     type: 'ready',
-    signature: sign(sigData, identity.privateKey).toString('base64'),
+    signature: sign(handshakeTranscript('initiator', hello, ack), identity.privateKey).toString(
+      'base64',
+    ),
   };
   const ready = encrypt(Buffer.from(JSON.stringify(readyPayload)), sessionKey);
 
@@ -115,12 +140,8 @@ export function finalizeHandshake(
   const ready = JSON.parse(readyJson.toString()) as InnerMessage;
   if (ready.type !== 'ready') throw new Error('Expected ready message');
 
-  const sigData = Buffer.concat([
-    Buffer.from(hello.nonce, 'base64'),
-    Buffer.from(ack.nonce, 'base64'),
-  ]);
-
-  if (!verify(sigData, Buffer.from(ready.signature, 'base64'), initiatorPublicKey)) {
+  const initiatorTranscript = handshakeTranscript('initiator', hello, ack);
+  if (!verify(initiatorTranscript, Buffer.from(ready.signature, 'base64'), initiatorPublicKey)) {
     throw new Error('Invalid ready signature — initiator identity check failed');
   }
 

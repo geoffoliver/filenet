@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+
+- **Handshake was open to man-in-the-middle attacks** — each side signed only the two nonces, not the ephemeral X25519 keys, so an attacker on the network path could substitute their own keys, pass both signature checks, and read or alter all traffic. Both sides now sign the whole exchange (identities, ephemeral keys, nonces, and the signer's role). **Breaking:** this version can't connect to peers running 0.2.10 or earlier; everyone needs to update.
+- **Accepted friends' identities weren't checked when dialing them** — any node answering at a friend's address with its own valid identity was connected, and could overwrite the friend's stored key with a `friend-response`. The connection is now refused unless the identity matches the accepted one. A friend who reinstalls with a new identity must be removed and re-added.
+
 ## [0.2.10] - 2026-07-22
 
 ### Added

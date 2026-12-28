@@ -996,6 +996,78 @@ describe('connectToPeer — handshake timeout', () => {
   });
 });
 
+describe('connectToPeer — accepted friend identity pinning', () => {
+  function serveResponder(responder: ReturnType<typeof generateIdentity>) {
+    const received: string[] = [];
+    const server = Bun.serve({
+      port: 0,
+      fetch(req, srv) {
+        if (srv.upgrade(req)) return undefined;
+        return new Response('Not Found', { status: 404 });
+      },
+      websocket: {
+        message(ws, raw) {
+          const wire = decodeMessage(typeof raw === 'string' ? raw : Buffer.from(raw));
+          received.push(wire.type);
+          if (wire.type === 'hello') {
+            ws.send(encodeMessage(createHelloAck_forTest(responder, wire).ack));
+          }
+        },
+      },
+    });
+    return { server, received };
+  }
+
+  function insertAcceptedFriend(friend: ReturnType<typeof generateIdentity>, port: number): void {
+    const now = new Date();
+    db.insert(friends)
+      .values({
+        id: randomUUID(),
+        name: 'Bob',
+        nodeId: friend.nodeId,
+        publicKey: friend.publicKey.toString('base64'),
+        address: '127.0.0.1',
+        port,
+        status: 'ACCEPTED',
+        addedAt: now,
+        acceptedAt: now,
+        updatedAt: now,
+      })
+      .run();
+  }
+
+  it('rejects a different identity answering at an accepted friend address', async () => {
+    const bob = generateIdentity();
+    const mallory = generateIdentity();
+    const { server, received } = serveResponder(mallory);
+    insertAcceptedFriend(bob, server.port!);
+    try {
+      await expect(
+        connectToPeer(generateIdentity(), db, '127.0.0.1', server.port!, 7734),
+      ).rejects.toThrow(/identity does not match/);
+      expect(getConnectedPeer(mallory.nodeId)).toBeUndefined();
+      expect(received).toEqual(['hello']);
+      expect(db.select().from(friends).get()?.nodeId).toBe(bob.nodeId);
+    } finally {
+      closeAndUnregisterPeer(mallory.nodeId);
+      server.stop(true);
+    }
+  });
+
+  it('connects when the accepted friend answers with its known identity', async () => {
+    const bob = generateIdentity();
+    const { server } = serveResponder(bob);
+    insertAcceptedFriend(bob, server.port!);
+    try {
+      const peer = await connectToPeer(generateIdentity(), db, '127.0.0.1', server.port!, 7734);
+      expect(peer.peerNodeId).toBe(bob.nodeId);
+    } finally {
+      closeAndUnregisterPeer(bob.nodeId);
+      server.stop(true);
+    }
+  });
+});
+
 describe('connectToPeer — full successful handshake and post-handshake messages', () => {
   it('registers the peer, resolves with it, updates the matching OUTGOING_PENDING friend row, and sends the friend-request', async () => {
     const initiator = generateIdentity();

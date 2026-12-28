@@ -14,7 +14,7 @@ export type HelloAckMessage = {
   publicKey: string; // base64 SPKI Ed25519
   ephemeralKey: string; // base64 SPKI X25519
   nonce: string; // base64 random bytes
-  // sign(initiator_nonce || receiver_nonce, receiver_identity_key)
+  // sign(handshakeTranscript('receiver', hello, ack), receiver_identity_key)
   signature: string; // base64
 };
 
@@ -22,7 +22,7 @@ export type HelloAckMessage = {
 
 export type ReadyMessage = {
   type: 'ready';
-  // sign(initiator_nonce || receiver_nonce, initiator_identity_key)
+  // sign(handshakeTranscript('initiator', hello, ack), initiator_identity_key)
   signature: string; // base64
 };
 

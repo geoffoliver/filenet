@@ -198,6 +198,24 @@ export function resolveVouch(fromNodeId: string, candidateNodeId: string, vouche
 
 export const HANDSHAKE_TIMEOUT_MS = 15_000;
 
+// A valid handshake only proves the peer owns *some* identity. When dialing an accepted friend,
+// it must be the identity we accepted, or anyone able to intercept the address could pose as them.
+function assertKnownFriendIdentity(db: Db, address: string, port: number, nodeId: string): void {
+  const friend = db
+    .select({ nodeId: friends.nodeId })
+    .from(friends)
+    .where(
+      and(eq(friends.address, address), eq(friends.port, port), eq(friends.status, 'ACCEPTED')),
+    )
+    .get();
+  if (friend?.nodeId && friend.nodeId !== nodeId) {
+    throw new Error(
+      'Peer identity does not match the accepted friend at this address (if they reinstalled ' +
+        'Filenet, remove them and add them again)',
+    );
+  }
+}
+
 export async function connectToPeer(
   identity: Identity,
   db: Db,
@@ -242,6 +260,7 @@ export async function connectToPeer(
 
         if (wire.type === 'hello-ack') {
           const { sessionKey: sk, ready } = processHelloAck(identity, ephemeral, hello, wire);
+          assertKnownFriendIdentity(db, address, port, wire.nodeId);
           sessionKey = sk;
           peerNodeId = wire.nodeId;
           peerPublicKey = Buffer.from(wire.publicKey, 'base64');
