@@ -1,5 +1,5 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, spyOn } from 'bun:test';
-import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
+import { appendFile, mkdir, mkdtemp, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import { eq } from 'drizzle-orm';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -13,6 +13,7 @@ import {
   runFileWatcherInProcess,
   startFileWatcher,
 } from '../watcher';
+import type { NativeWatchCallback } from '../native-watcher';
 import { sharedFiles } from '../schema';
 
 const TEST_DB_URL = 'file:./data/test-watcher.db';
@@ -24,20 +25,12 @@ let handle: FileWatcherHandle | null = null;
 // the real debounce/grace-period code paths.
 const FAST_OPTIONS = { deleteGraceMs: 50, stabilityThresholdMs: 20 };
 
-// chokidar's initial readdir must finish before `ignoreInitial: true` stops
-// treating a newly-written file as part of the "initial" state. A file
-// created before this settles (or before the watcher is even started) will
-// never fire `add` — it's silently treated as pre-existing. This margin is
-// generous relative to that readdir, which is near-instant for the tiny
-// temp directories these tests use.
+// Time for the native subscription to attach before a test writes files.
 const WARMUP_MS = 200;
 
-// Separately: starting a watcher immediately after writing a file can make
-// macOS FSEvents replay that very-recent write as a live event once the
-// watcher attaches, bypassing ignoreInitial entirely (independently
-// verified — a longer WARMUP_MS *after* starting does not help; only a gap
-// *before* starting does, and 500ms+ eliminates it). Use this wherever a
-// test deliberately writes a file before starting the watcher.
+// Starting a watcher immediately after writing a file can make macOS
+// FSEvents replay that very-recent write as a live event. Use this gap
+// wherever a test deliberately writes a file before starting the watcher.
 const PRE_EXISTING_SETTLE_MS = 600;
 
 function findFile(path: string) {
@@ -52,11 +45,7 @@ async function waitFor(check: () => boolean, timeoutMs = 2000): Promise<void> {
   }
 }
 
-// Starts the watcher and waits out WARMUP_MS before returning, so callers
-// can immediately write files that are guaranteed to be seen as new (not
-// swallowed by ignoreInitial). Always start the watcher on an empty/already-
-// stable directory when using this helper — anything written to `folders`
-// before this resolves is still at risk of being treated as pre-existing.
+// Starts the watcher and waits for its subscription to attach.
 async function startWatcher(
   folders: string[],
   options: FileWatcherOptions = FAST_OPTIONS,
@@ -90,11 +79,8 @@ afterEach(() => {
 });
 
 describe('isIgnoredPath', () => {
-  // Pure-logic tests, deterministic on any OS: chokidar always hands
-  // `ignored` a forward-slash-normalized path (even on Windows), while a
-  // configured folder can still be backslash-based if the app is running
-  // on Windows. These exercise that exact mismatch without needing an
-  // actual Windows machine.
+  // A configured folder is backslash-based on Windows; these cover that
+  // without needing an actual Windows machine.
   it('does not ignore the watched root itself, given a Windows-style backslash folder', () => {
     expect(isIgnoredPath('C:/Users/geoff/Movies', ['C:\\Users\\geoff\\Movies'])).toBe(false);
   });
@@ -143,14 +129,11 @@ describe('runFileWatcherInProcess — add/change', () => {
     await writeFile(path, 'original');
     // Let the write settle before starting the watcher (see
     // PRE_EXISTING_SETTLE_MS above) so the OS doesn't replay it as a live
-    // event once chokidar attaches.
+    // event once the watcher attaches.
     await Bun.sleep(PRE_EXISTING_SETTLE_MS);
     handle = runFileWatcherInProcess(db, [dir], FAST_OPTIONS);
 
-    // ignoreInitial: true means the pre-existing file above is not indexed
-    // by the watcher itself — confirm that. This wait also serves as the
-    // watcher's warm-up: only after it elapses is a *new* write guaranteed
-    // to be seen as a real change rather than folded into the initial scan.
+    // Files that were already there are the scan's job, not the watcher's.
     await Bun.sleep(WARMUP_MS);
     expect(findFile(path)).toBeNull();
 
@@ -192,18 +175,8 @@ describe('runFileWatcherInProcess — add/change', () => {
     await rm(path);
     await symlink(target, path);
 
-    // What event (if any) chokidar fires for "file deleted, symlink
-    // recreated at the same path" is platform-dependent: on macOS it
-    // fires 'change', which handleAddOrChange cleans up on its own. On
-    // Linux (verified via a native-filesystem repro, not a flaky-CI
-    // guess), chokidar never emits add/change here at all — only the
-    // original 'unlink'. checkForSymlinkReplacement (server/watcher.ts)
-    // is what actually guarantees cleanup on every platform: it runs
-    // unconditionally on every unlink after a short `stabilityThresholdMs`
-    // settle window (20ms here) and removes the row itself if a symlink
-    // is what it finds. `deleteGraceMs` (8000ms) is set far beyond that
-    // settle window so this assertion can only pass via the fast settle
-    // check, not the slow grace-period fallback in confirmAndRemove.
+    // deleteGraceMs is far beyond this timeout, so this can only pass by
+    // noticing the symlink, not by waiting out the grace period.
     await waitFor(() => findFile(path) === null, 3000);
   });
 
@@ -289,7 +262,7 @@ describe('runFileWatcherInProcess — delete', () => {
     await Bun.sleep(PRE_EXISTING_SETTLE_MS);
 
     // A separate watcher instance backed by an already-closed DB connection
-    // guarantees removeIndexedFile throws when the grace-period timer
+    // guarantees removeIndexedTree throws when the grace-period timer
     // fires. Reaching the final assertion below — rather than the process
     // dying from an unhandled rejection — is the proof confirmAndRemove
     // guards that call.
@@ -319,6 +292,152 @@ describe('runFileWatcherInProcess — delete', () => {
   });
 });
 
+describe('runFileWatcherInProcess — folders and bulk changes', () => {
+  it('indexes everything inside a folder that is moved in', async () => {
+    const dir = join(tmpDir, 'move-in');
+    const outside = join(tmpDir, 'move-in-source');
+    await mkdir(dir);
+    await mkdir(join(outside, 'disc 1'), { recursive: true });
+    await writeFile(join(outside, 'cover.txt'), 'cover');
+    await writeFile(join(outside, 'disc 1', 'track.txt'), 'track');
+    handle = await startWatcher([dir]);
+
+    await rename(outside, join(dir, 'album'));
+
+    await waitFor(() => findFile(join(dir, 'album', 'cover.txt')) !== null);
+    await waitFor(() => findFile(join(dir, 'album', 'disc 1', 'track.txt')) !== null);
+  });
+
+  it('removes every row below a folder that is moved out, and nothing next to it', async () => {
+    const dir = join(tmpDir, 'move-out');
+    await mkdir(join(dir, 'album', 'disc 1'), { recursive: true });
+    await mkdir(join(dir, 'album 2'));
+    handle = await startWatcher([dir]);
+    const inside = join(dir, 'album', 'disc 1', 'track.txt');
+    const sibling = join(dir, 'album 2', 'track.txt');
+    await writeFile(inside, 'track');
+    await writeFile(sibling, 'other track');
+    await waitFor(() => findFile(inside) !== null && findFile(sibling) !== null);
+
+    await rename(join(dir, 'album'), join(tmpDir, 'move-out-destination'));
+
+    await waitFor(() => findFile(inside) === null);
+    expect(findFile(sibling)).not.toBeNull();
+  });
+
+  it('indexes every file in a large burst', async () => {
+    const dir = join(tmpDir, 'burst');
+    await mkdir(dir);
+    handle = await startWatcher([dir]);
+
+    for (let i = 0; i < 500; i++) await writeFile(join(dir, `${i}.txt`), `file ${i}`);
+
+    await waitFor(() => db.select().from(sharedFiles).all().length === 500, 10_000);
+  }, 15_000);
+
+  it('does not index a file until it stops growing', async () => {
+    const dir = join(tmpDir, 'growing');
+    await mkdir(dir);
+    handle = await startWatcher([dir], { deleteGraceMs: 50, stabilityThresholdMs: 250 });
+
+    const path = join(dir, 'copying.txt');
+    await writeFile(path, 'x');
+    for (let i = 0; i < 10; i++) {
+      await Bun.sleep(80);
+      expect(findFile(path)).toBeNull();
+      await appendFile(path, 'x');
+    }
+
+    await waitFor(() => findFile(path) !== null, 3000);
+    expect(Number(findFile(path)?.size)).toBe(11);
+  });
+
+  it('indexes files under the configured path when the shared folder is a symlink', async () => {
+    const target = join(tmpDir, 'symlink-root-target');
+    const dir = join(tmpDir, 'symlink-root');
+    await mkdir(target);
+    await symlink(target, dir);
+    handle = await startWatcher([dir]);
+
+    await writeFile(join(target, 'song.txt'), 'song');
+
+    await waitFor(() => findFile(join(dir, 'song.txt')) !== null);
+  });
+});
+
+describe('runFileWatcherInProcess — unavailable folders', () => {
+  const HEALTH_OPTIONS = { ...FAST_OPTIONS, healthCheckMs: 50 };
+
+  it('keeps rows when the whole shared folder disappears, then rescans when it returns', async () => {
+    const dir = join(tmpDir, 'unplugged');
+    const elsewhere = join(tmpDir, 'unplugged-away');
+    await mkdir(dir);
+    let rescans = 0;
+    const errorSpy = spyOn(console, 'error').mockImplementation(() => {});
+    handle = runFileWatcherInProcess(db, [dir], HEALTH_OPTIONS, {
+      onRescanNeeded: () => rescans++,
+    });
+    await Bun.sleep(WARMUP_MS);
+    const path = join(dir, 'movie.txt');
+    await writeFile(path, 'movie');
+    await waitFor(() => findFile(path) !== null);
+    expect(rescans).toBe(0);
+
+    await rename(dir, elsewhere);
+    await Bun.sleep(400); // well past the 50ms delete grace period
+    expect(findFile(path)).not.toBeNull();
+
+    await rename(elsewhere, dir);
+    await waitFor(() => rescans === 1);
+
+    const later = join(dir, 'later.txt');
+    await writeFile(later, 'later');
+    await waitFor(() => findFile(later) !== null);
+    errorSpy.mockRestore();
+  });
+
+  it('starts watching, and asks for a rescan, once a missing folder appears', async () => {
+    const dir = join(tmpDir, 'not-mounted-yet');
+    let rescans = 0;
+    const errorSpy = spyOn(console, 'error').mockImplementation(() => {});
+    handle = runFileWatcherInProcess(db, [dir], HEALTH_OPTIONS, {
+      onRescanNeeded: () => rescans++,
+    });
+    await Bun.sleep(300);
+    expect(rescans).toBe(0);
+    // Reported once, not on every health check.
+    expect(errorSpy).toHaveBeenCalledTimes(1);
+
+    await mkdir(dir);
+    await waitFor(() => rescans === 1);
+    errorSpy.mockRestore();
+  });
+
+  it('re-subscribes and asks for a rescan when the OS drops events', async () => {
+    const dir = join(tmpDir, 'dropped-events');
+    await mkdir(dir);
+    const callbacks: NativeWatchCallback[] = [];
+    let unsubscribes = 0;
+    let rescans = 0;
+    const errorSpy = spyOn(console, 'error').mockImplementation(() => {});
+    handle = runFileWatcherInProcess(db, [dir], HEALTH_OPTIONS, {
+      onRescanNeeded: () => rescans++,
+      subscribe: async (_dir, callback) => {
+        callbacks.push(callback);
+        return async () => void unsubscribes++;
+      },
+    });
+    await waitFor(() => callbacks.length === 1);
+
+    callbacks[0](new Error('Events were dropped'), []);
+
+    await waitFor(() => rescans === 1);
+    expect(callbacks).toHaveLength(2);
+    expect(unsubscribes).toBe(1);
+    errorSpy.mockRestore();
+  });
+});
+
 describe('runFileWatcherInProcess — syncFolders', () => {
   it('starts watching a newly added folder', async () => {
     const dir1 = join(tmpDir, 'sync-add-1');
@@ -328,9 +447,6 @@ describe('runFileWatcherInProcess — syncFolders', () => {
     handle = await startWatcher([dir1]);
 
     handle.syncFolders([dir1, dir2]);
-    // chokidar's readdir for the newly-added folder needs the same
-    // warm-up as a fresh runFileWatcherInProcess() call before writes to it are
-    // guaranteed to be seen as new.
     await Bun.sleep(WARMUP_MS);
 
     const path = join(dir2, 'new-folder-file.txt');
@@ -346,7 +462,7 @@ describe('runFileWatcherInProcess — syncFolders', () => {
     handle = await startWatcher([dir1, dir2]);
 
     handle.syncFolders([dir1]);
-    // Give unwatch() a moment to take effect before proving dir2 is ignored.
+    // Give the unsubscribe a moment to take effect before proving dir2 is ignored.
     await Bun.sleep(WARMUP_MS);
 
     const path = join(dir2, 'removed-folder-file.txt');
@@ -390,9 +506,7 @@ describe('runFileWatcherInProcess — stop', () => {
 
 // startFileWatcher is the production entry point: it runs
 // runFileWatcherInProcess (exercised thoroughly above) inside
-// watcher-worker.ts on its own thread rather than this one, so a folder
-// with many pre-existing files doesn't block the main thread while
-// chokidar walks it (see CHANGELOG). These are deliberately few and
+// watcher-worker.ts on its own thread rather than this one. These are deliberately few and
 // end-to-end — the reactive/timing behavior itself is already covered
 // in-process above; this just proves the worker wiring (init/sync/stop)
 // actually works.
@@ -403,7 +517,7 @@ describe('startFileWatcher (worker-based)', () => {
     await Bun.sleep(PRE_EXISTING_SETTLE_MS);
 
     handle = startFileWatcher(db.$client.filename, [dir], FAST_OPTIONS);
-    await Bun.sleep(500); // worker spin-up + chokidar warmup, on top of WARMUP_MS
+    await Bun.sleep(500); // worker spin-up, on top of WARMUP_MS
 
     const path = join(dir, 'new.txt');
     await writeFile(path, 'content');
@@ -418,7 +532,7 @@ describe('startFileWatcher (worker-based)', () => {
     handle = startFileWatcher(db.$client.filename, [], FAST_OPTIONS);
     await Bun.sleep(500);
     handle.syncFolders([dir]);
-    await Bun.sleep(300); // let the worker's chokidar.add() settle
+    await Bun.sleep(300); // let the worker's subscription attach
 
     const path = join(dir, 'synced.txt');
     await writeFile(path, 'content');

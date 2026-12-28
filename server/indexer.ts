@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto';
 
 import type { Changes } from 'bun:sqlite';
 
-import { SQL, and, eq, lt, or, sql } from 'drizzle-orm';
+import { SQL, and, eq, gte, lt, or, sql } from 'drizzle-orm';
 
 import type { Db } from './db';
 import type { SharedFile } from './schema';
@@ -160,8 +160,19 @@ export async function removeStaleEntries(
   return result.changes;
 }
 
-export async function removeIndexedFile(db: Db, path: string): Promise<void> {
-  db.delete(sharedFiles).where(eq(sharedFiles.path, path)).run();
+// Removes a file's row, or every row below a folder. Uses a key range
+// rather than LIKE so it stays an index lookup: deleting a big folder can
+// call this once per file.
+export function removeIndexedTree(db: Db, path: string): void {
+  const afterSep = String.fromCharCode(sep.charCodeAt(0) + 1);
+  db.delete(sharedFiles)
+    .where(
+      or(
+        eq(sharedFiles.path, path),
+        and(gte(sharedFiles.path, path + sep), lt(sharedFiles.path, path + afterSep)),
+      ),
+    )
+    .run();
 }
 
 // 35791 * 60_000 ms = 2_147_460_000 ms, just under setTimeout's 32-bit signed limit

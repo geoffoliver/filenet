@@ -16,7 +16,7 @@ import { connectToPeer, getConnectedPeer, unregisterPeer } from './connections';
 import { createUpdateManager, parseFinishUpdateArgs, runFinishUpdate } from './updater';
 import { getOrCreateSettings, parseSharedFolders } from './config';
 import { isCompiledBinary, resolveAssetPath } from './runtime-paths';
-import { startPeriodicRescan, stopScanWorker } from './indexer';
+import { scanAndIndex, startPeriodicRescan, stopScanWorker } from './indexer';
 import { createUiServer } from './ui-server';
 import { getOrCreateIdentity } from './identity';
 import { openBrowser } from './browser-opener';
@@ -115,7 +115,16 @@ const stopRescan = startPeriodicRescan(
 // CPU from a stuck FSEvents retry loop on some Intel Macs), so re-reading it
 // from a running process would just re-trigger whatever's already broken.
 const fileWatcher = startupSettings.enableFileWatcher
-  ? startFileWatcher(db.$client.filename, parseSharedFolders(startupSettings.sharedFolders))
+  ? startFileWatcher(
+      db.$client.filename,
+      parseSharedFolders(startupSettings.sharedFolders),
+      undefined,
+      () => {
+        getOrCreateSettings(db)
+          .then((s) => scanAndIndex(db, parseSharedFolders(s.sharedFolders)))
+          .catch((err) => console.error('Rescan requested by file watcher failed:', err));
+      },
+    )
   : undefined;
 
 const connectPeerFn = (

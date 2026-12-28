@@ -1,21 +1,39 @@
-import { lstat } from 'node:fs/promises';
-import { normalize } from 'node:path';
+import { join, normalize, relative, sep } from 'node:path';
+import { lstat, realpath, stat } from 'node:fs/promises';
 
-import { type FSWatcher, watch } from 'chokidar';
-
-import { indexFile, removeIndexedFile } from './indexer';
+import {
+  type NativeWatchEvent,
+  type Subscribe,
+  type Unsubscribe,
+  subscribe as nativeSubscribe,
+} from './native-watcher';
+import type { WatcherWorkerMessage, WatcherWorkerResponse } from './watcher-worker';
+import { indexFile, removeIndexedTree, scanDirectory } from './indexer';
 import type { Db } from './db';
-import type { WatcherWorkerMessage } from './watcher-worker';
 import { resolveWorkerPath } from './runtime-paths';
 
 export const DEFAULT_DELETE_GRACE_MS = 30_000;
 export const DEFAULT_STABILITY_THRESHOLD_MS = 2000;
+export const DEFAULT_HEALTH_CHECK_MS = 15_000;
+
+// Each job may hash a multi-gigabyte file. Two at once stops one huge file
+// from holding up everything behind it without thrashing a single disk.
+const INDEX_CONCURRENCY = 2;
 
 const DOTFILE_SEGMENT = /(^|[/\\])\../;
 
 export interface FileWatcherOptions {
   deleteGraceMs?: number;
   stabilityThresholdMs?: number;
+  healthCheckMs?: number;
+}
+
+export interface FileWatcherDeps {
+  // Called when changes may have been missed (the OS dropped events, or a
+  // folder came back after being unavailable), so only a rescan can tell
+  // what's different.
+  onRescanNeeded?: () => void;
+  subscribe?: Subscribe;
 }
 
 export interface FileWatcherHandle {
@@ -23,230 +41,354 @@ export interface FileWatcherHandle {
   syncFolders: (folders: string[]) => void;
 }
 
-// chokidar always hands `ignored` a forward-slash-normalized path (its own
-// internal normalizePath()), on every platform — including Windows, where
-// a configured folder path is still backslash-based. Normalize the folder
-// the same way before comparing, or the prefix match below never fires on
-// Windows, silently ignoring everything (verified against chokidar's
-// source: matchPatterns() -> normalizePath() converts `\` to `/` before
-// any `ignored` predicate runs, for both file paths and the watched root).
 function toComparablePath(path: string): string {
   return normalize(path).replace(/\\/g, '/');
 }
 
 // Mirrors scanDirectory's dotfile skip (server/indexer.ts) — only tests
-// each entry as it recurses, never the configured root folder or anything
-// above it. Strip the matching watched root off first so a shared folder
-// living under a dotted ancestor (e.g. ~/.Movies) isn't wrongly excluded.
+// entries below the configured folder, never the folder itself or anything
+// above it, so a shared folder living under a dotted ancestor (e.g.
+// ~/.Movies) isn't wrongly excluded.
 export function isIgnoredPath(path: string, folders: Iterable<string>): boolean {
+  const comparable = toComparablePath(path);
   for (const folder of folders) {
     const normalizedFolder = toComparablePath(folder);
-    if (path === normalizedFolder) return false;
+    if (comparable === normalizedFolder) return false;
     const prefix = normalizedFolder.endsWith('/') ? normalizedFolder : `${normalizedFolder}/`;
-    if (path.startsWith(prefix)) {
-      return DOTFILE_SEGMENT.test(path.slice(prefix.length));
+    if (comparable.startsWith(prefix)) {
+      return DOTFILE_SEGMENT.test(comparable.slice(prefix.length));
     }
   }
-  // Not under any currently-watched folder (e.g. a stale event right after
-  // syncFolders removed it) — fail safe and ignore it.
+  // Not under any currently-watched folder — fail safe and ignore it.
   return true;
 }
 
-// Cleans up any indexed row for a path handleAddOrChange decided NOT to
-// index (symlink, non-regular file, or vanished before it could be
-// stat'd/read). An add/change event always cancels a pending delete timer
-// for the same path first (see cancelPendingDelete below) — if we then
-// bail out here without indexing, nothing else is left to remove a
-// previously-indexed row at that path, so it would otherwise survive
-// until the next periodic/manual scan. removeIndexedFile is a no-op when
-// no row exists, so calling this unconditionally is safe.
-async function removeStaleRow(db: Db, path: string): Promise<void> {
-  try {
-    await removeIndexedFile(db, path);
-  } catch (err) {
-    console.error(`File watcher: failed to remove stale index row for ${path}:`, err);
-  }
+function errorCode(err: unknown): string | undefined {
+  return (err as NodeJS.ErrnoException).code;
 }
 
-async function handleAddOrChange(db: Db, path: string): Promise<void> {
-  try {
-    const s = await lstat(path);
-    if (s.isSymbolicLink()) {
-      await removeStaleRow(db, path);
-      return;
-    }
-  } catch (err) {
-    const code = (err as NodeJS.ErrnoException).code;
-    if (code === 'ENOENT') {
-      await removeStaleRow(db, path);
-      return;
-    }
-    console.error(`File watcher: failed to stat ${path}:`, err);
-    return;
-  }
-  try {
-    await indexFile(db, path);
-  } catch (err) {
-    const code = (err as NodeJS.ErrnoException).code;
-    if (code === 'ENOENT') {
-      await removeStaleRow(db, path);
-      return;
-    }
-    console.error(`File watcher: failed to index ${path}:`, err);
-  }
+interface WatchedRoot {
+  folder: string;
+  // Filesystem the folder was on when subscribed. A different value later
+  // means a drive was unmounted (leaving an empty mount point) or swapped.
+  dev: number | null;
+  unsubscribe: Unsubscribe | null;
+  // Changes may have happened unseen; rescan once watching (again).
+  missedChanges: boolean;
+  checking: boolean;
+  lastError: string | null;
 }
 
-async function confirmAndRemove(db: Db, path: string): Promise<void> {
-  try {
-    const s = await lstat(path);
-    if (s.isSymbolicLink()) {
-      // A symlink now lives at this path. Symlinks are never indexed, and
-      // on some platforms (verified on Linux/inotify via chokidar's own
-      // event model) chokidar never emits an add/change event when a
-      // deleted file is immediately replaced by a symlink at the same
-      // path — unlike macOS, where that same sequence fires a change
-      // event that handleAddOrChange cleans up reactively. Without this,
-      // the stale row would survive indefinitely on those platforms
-      // instead of just until the next periodic rescan.
-      await removeStaleRow(db, path);
-    }
-    // Otherwise a real file exists again — an add/change event already
-    // re-indexed it (or will shortly); nothing to do here.
-  } catch (err) {
-    const code = (err as NodeJS.ErrnoException).code;
-    if (code === 'ENOENT') {
-      try {
-        await removeIndexedFile(db, path);
-      } catch (removeErr) {
-        // This runs fire-and-forget from a setTimeout callback (see
-        // `void confirmAndRemove(...)` below) — an uncaught rejection here
-        // would be an unhandled promise rejection that crashes the process.
-        console.error(`File watcher: failed to remove deleted file ${path} from index:`, removeErr);
-      }
-    } else {
-      console.error(`File watcher: failed to confirm deletion of ${path}:`, err);
-    }
-  }
+interface PendingPath {
+  timer: ReturnType<typeof setTimeout>;
+  // size:mtime at the previous check; two equal samples mean the file has
+  // stopped being written to.
+  sample: string | null;
 }
 
-// Fast path for the same symlink-replacement case confirmAndRemove guards
-// against as a fallback (see its comment): on platforms where chokidar
-// never emits an add/change event for it, waiting out the full
-// deleteGraceMs to notice is needlessly slow when a short settle window
-// is enough to tell a symlink apart from a file that's still mid-write.
-// `cancelPendingDelete` is passed in (rather than closed over) because
-// this function is defined outside runFileWatcherInProcess, same as
-// confirmAndRemove.
-async function checkForSymlinkReplacement(
-  db: Db,
-  path: string,
-  settleMs: number,
-  cancelPendingDelete: (path: string) => void,
-): Promise<void> {
-  await new Promise((resolve) => setTimeout(resolve, settleMs));
-  try {
-    const s = await lstat(path);
-    if (!s.isSymbolicLink()) return; // real file — let add/change handle it normally
-  } catch {
-    return; // still gone — let the deleteGraceMs timer run its course
-  }
-  cancelPendingDelete(path);
-  await removeStaleRow(db, path);
-}
-
-// The real chokidar-backed implementation. Runs inside watcher-worker.ts
-// (own thread, own db connection) in production — see startFileWatcher
-// below — but is kept independently exported/tested here, same as
-// indexer.ts's performScan/scanAndIndex split, so its reactive/timing
-// behavior (grace periods, debounce, symlink handling) has direct test
-// coverage that doesn't need a real worker thread.
+// The real implementation. Runs inside watcher-worker.ts (own thread, own
+// db connection) in production — see startFileWatcher below — but is
+// exported so its timing behavior can be tested without a worker thread.
 export function runFileWatcherInProcess(
   db: Db,
   folders: string[],
   options: FileWatcherOptions = {},
+  deps: FileWatcherDeps = {},
 ): FileWatcherHandle {
   const {
     deleteGraceMs = DEFAULT_DELETE_GRACE_MS,
     stabilityThresholdMs = DEFAULT_STABILITY_THRESHOLD_MS,
+    healthCheckMs = DEFAULT_HEALTH_CHECK_MS,
   } = options;
+  const { onRescanNeeded, subscribe = nativeSubscribe } = deps;
 
-  const watched = new Set(folders);
+  const roots = new Map<string, WatchedRoot>();
+  const settling = new Map<string, PendingPath>();
   const pendingDeletes = new Map<string, ReturnType<typeof setTimeout>>();
+  const indexQueue = new Set<string>();
+  let indexing = 0;
+  let stopped = false;
 
-  function cancelPendingDelete(path: string) {
-    const timer = pendingDeletes.get(path);
-    if (timer !== undefined) {
-      clearTimeout(timer);
-      pendingDeletes.delete(path);
+  function isActive(root: WatchedRoot): boolean {
+    return !stopped && roots.get(root.folder) === root;
+  }
+
+  // A vanished path only counts as deleted if its shared folder is still
+  // there. Otherwise unplugging a drive would wipe its whole index.
+  async function isAvailable(root: WatchedRoot): Promise<boolean> {
+    try {
+      const s = await stat(root.folder);
+      return s.isDirectory() && (root.dev === null || s.dev === root.dev);
+    } catch {
+      return false;
     }
   }
 
-  const watcher: FSWatcher = watch([...watched], {
-    ignoreInitial: true,
-    followSymlinks: false,
-    ignored: (path: string) => isIgnoredPath(path, watched),
-    awaitWriteFinish: { stabilityThreshold: stabilityThresholdMs, pollInterval: 20 },
-  });
+  function removeRows(path: string): void {
+    try {
+      removeIndexedTree(db, path);
+    } catch (err) {
+      console.error(`File watcher: failed to remove deleted file ${path} from index:`, err);
+    }
+  }
 
-  watcher.on('add', (path) => {
-    cancelPendingDelete(path);
-    void handleAddOrChange(db, path);
-  });
-  watcher.on('change', (path) => {
-    cancelPendingDelete(path);
-    void handleAddOrChange(db, path);
-  });
-  watcher.on('unlink', (path) => {
-    cancelPendingDelete(path);
+  function cancelPendingDelete(path: string): void {
+    clearTimeout(pendingDeletes.get(path));
+    pendingDeletes.delete(path);
+  }
+
+  function scheduleDelete(root: WatchedRoot, path: string): void {
+    if (pendingDeletes.has(path)) return;
     const timer = setTimeout(() => {
       pendingDeletes.delete(path);
-      void confirmAndRemove(db, path);
+      void confirmDelete(root, path);
     }, deleteGraceMs);
     pendingDeletes.set(path, timer);
-    void checkForSymlinkReplacement(db, path, stabilityThresholdMs, cancelPendingDelete);
-  });
-  watcher.on('error', (err) => {
-    console.error('File watcher error:', err);
-  });
+  }
+
+  async function confirmDelete(root: WatchedRoot, path: string): Promise<void> {
+    try {
+      await lstat(path);
+      return; // it's back; its own event takes care of indexing it
+    } catch (err) {
+      const code = errorCode(err);
+      if (code !== 'ENOENT' && code !== 'ENOTDIR') {
+        console.error(`File watcher: failed to confirm deletion of ${path}:`, err);
+        return;
+      }
+    }
+    if ((await isAvailable(root)) && isActive(root)) removeRows(path);
+  }
+
+  // (Re)starts the wait for a path to stop changing.
+  function scheduleSettle(root: WatchedRoot, path: string, sample: string | null = null): void {
+    clearTimeout(settling.get(path)?.timer);
+    const timer = setTimeout(() => void settle(root, path), stabilityThresholdMs);
+    settling.set(path, { timer, sample });
+  }
+
+  async function settle(root: WatchedRoot, path: string): Promise<void> {
+    const pending = settling.get(path);
+    let s;
+    try {
+      s = await lstat(path);
+    } catch (err) {
+      if (settling.get(path) !== pending) return;
+      settling.delete(path);
+      const code = errorCode(err);
+      if (!isActive(root)) return;
+      if (code === 'ENOENT' || code === 'ENOTDIR') scheduleDelete(root, path);
+      else console.error(`File watcher: failed to stat ${path}:`, err);
+      return;
+    }
+    // A newer event rescheduled this path while lstat was running.
+    if (settling.get(path) !== pending) return;
+    settling.delete(path);
+    if (!isActive(root)) return;
+
+    if (s.isSymbolicLink()) {
+      // Never indexed; drop whatever a real file or folder left behind here.
+      cancelPendingDelete(path);
+      removeRows(path);
+      return;
+    }
+    if (s.isDirectory()) {
+      cancelPendingDelete(path);
+      await settleDirectory(root, path);
+      return;
+    }
+    if (!s.isFile()) return;
+
+    cancelPendingDelete(path);
+    const sample = `${s.size}:${s.mtimeMs}`;
+    if (sample !== pending?.sample) {
+      scheduleSettle(root, path, sample);
+      return;
+    }
+    indexQueue.add(path);
+    drainIndexQueue();
+  }
+
+  // A folder moved or copied in can arrive as one event for the folder
+  // itself, with nothing for the files inside it.
+  async function settleDirectory(root: WatchedRoot, path: string): Promise<void> {
+    try {
+      for await (const file of scanDirectory(path)) {
+        if (!isActive(root)) return;
+        if (!settling.has(file)) scheduleSettle(root, file);
+      }
+    } catch (err) {
+      console.error(`File watcher: failed to read folder ${path}:`, err);
+    }
+  }
+
+  function drainIndexQueue(): void {
+    for (const path of indexQueue) {
+      if (stopped || indexing >= INDEX_CONCURRENCY) return;
+      indexQueue.delete(path);
+      if (isIgnoredPath(path, roots.keys())) continue;
+      indexing++;
+      void indexFile(db, path)
+        .catch((err: unknown) => {
+          // Gone again already: its delete event handles the row.
+          if (errorCode(err) === 'ENOENT') return;
+          console.error(`File watcher: failed to index ${path}:`, err);
+        })
+        .finally(() => {
+          indexing--;
+          drainIndexQueue();
+        });
+    }
+  }
+
+  function handleEvents(root: WatchedRoot, realRoot: string, events: NativeWatchEvent[]): void {
+    for (const event of events) {
+      const rel = relative(realRoot, event.path);
+      if (rel === '') {
+        void checkRoot(root);
+        continue;
+      }
+      if (rel === '..' || rel.startsWith(`..${sep}`)) continue;
+      // The OS reports real paths; the index uses the folder as configured,
+      // which may go through a symlink.
+      const path = join(root.folder, rel);
+      if (isIgnoredPath(path, [root.folder])) continue;
+      if (event.type === 'delete') scheduleDelete(root, path);
+      else cancelPendingDelete(path);
+      // Deletes settle too: that's what notices a symlink put in the
+      // file's place without waiting out the whole grace period.
+      scheduleSettle(root, path);
+    }
+  }
+
+  function reportOnce(root: WatchedRoot, message: string): void {
+    if (root.lastError === message) return;
+    root.lastError = message;
+    console.error(`File watcher: ${root.folder}: ${message}`);
+  }
+
+  async function release(root: WatchedRoot): Promise<void> {
+    const unsubscribe = root.unsubscribe;
+    root.unsubscribe = null;
+    root.dev = null;
+    try {
+      await unsubscribe?.();
+    } catch {
+      // Already gone along with the folder.
+    }
+  }
+
+  async function subscribeRoot(root: WatchedRoot): Promise<void> {
+    const { dev } = await stat(root.folder);
+    const realRoot = await realpath(root.folder);
+    const unsubscribe = await subscribe(realRoot, (err, events) => {
+      if (!isActive(root)) return;
+      if (err) {
+        reportOnce(root, `lost track of changes, rescanning (${err.message})`);
+        root.missedChanges = true;
+        return; // the next health check re-subscribes
+      }
+      handleEvents(root, realRoot, events);
+    });
+    root.unsubscribe = unsubscribe;
+    root.dev = dev;
+    if (!isActive(root)) await release(root);
+  }
+
+  async function checkRoot(root: WatchedRoot): Promise<void> {
+    if (root.checking || !isActive(root)) return;
+    root.checking = true;
+    try {
+      const available = await isAvailable(root);
+      if (root.unsubscribe && (!available || root.missedChanges)) {
+        root.missedChanges = true;
+        await release(root);
+      }
+      if (!isActive(root)) return;
+      if (root.unsubscribe) return;
+      // isAvailable compared against the old filesystem; release() reset
+      // that, so ask again before treating the folder as missing.
+      if (!available && !(await isAvailable(root))) {
+        root.missedChanges = true;
+        reportOnce(root, 'not available, will keep checking');
+        return;
+      }
+      await subscribeRoot(root);
+      if (!isActive(root)) return;
+      root.lastError = null;
+      if (root.missedChanges) {
+        root.missedChanges = false;
+        onRescanNeeded?.();
+      }
+    } catch (err) {
+      root.missedChanges = true;
+      reportOnce(root, `could not start watching (${(err as Error).message})`);
+    } finally {
+      root.checking = false;
+    }
+  }
+
+  function addRoot(folder: string): void {
+    const root: WatchedRoot = {
+      folder,
+      dev: null,
+      unsubscribe: null,
+      missedChanges: false,
+      checking: false,
+      lastError: null,
+    };
+    roots.set(folder, root);
+    void checkRoot(root);
+  }
+
+  for (const folder of new Set(folders)) addRoot(folder);
+  const healthTimer = setInterval(() => {
+    for (const root of roots.values()) void checkRoot(root);
+  }, healthCheckMs);
 
   return {
     stop: () => {
+      stopped = true;
+      clearInterval(healthTimer);
+      for (const { timer } of settling.values()) clearTimeout(timer);
       for (const timer of pendingDeletes.values()) clearTimeout(timer);
+      settling.clear();
       pendingDeletes.clear();
-      watcher.close().catch(() => {});
+      indexQueue.clear();
+      for (const root of roots.values()) void release(root);
+      roots.clear();
     },
-    syncFolders: (folders: string[]) => {
-      const next = new Set(folders);
-      for (const folder of next) {
-        if (!watched.has(folder)) {
-          watched.add(folder);
-          watcher.add(folder);
-        }
+    syncFolders: (nextFolders: string[]) => {
+      const next = new Set(nextFolders);
+      for (const [folder, root] of [...roots]) {
+        if (next.has(folder)) continue;
+        roots.delete(folder);
+        void release(root);
       }
-      for (const folder of [...watched]) {
-        if (!next.has(folder)) {
-          watched.delete(folder);
-          void watcher.unwatch(folder);
-        }
+      for (const folder of next) {
+        if (!roots.has(folder)) addRoot(folder);
       }
     },
   };
 }
 
-// The actual entry point used in production: runs runFileWatcherInProcess
-// inside watcher-worker.ts on its own thread instead of this one. Takes a
-// database file path rather than an open Db — a worker thread can't share
-// the caller's connection, so it opens its own to the same file (see
-// server/db.ts's createDb; SQLite's WAL mode supports multiple connections
-// to one file). Same public shape as the old in-process version (a
-// FileWatcherHandle), so callers (server/index.ts, server/management.ts)
-// don't need to know or care that the real work happens elsewhere.
+// The entry point used in production: runs runFileWatcherInProcess inside
+// watcher-worker.ts on its own thread, so indexing changed files never
+// competes with the HTTP server. Takes a database path rather than an open
+// Db because a worker can't share the caller's connection.
 export function startFileWatcher(
   dbPath: string,
   folders: string[],
   options?: FileWatcherOptions,
+  onRescanNeeded?: () => void,
 ): FileWatcherHandle {
   const worker = new Worker(resolveWorkerPath('watcher-worker', import.meta.dir));
+  worker.onmessage = (event: MessageEvent<WatcherWorkerResponse>) => {
+    if (event.data.type === 'rescan-needed') onRescanNeeded?.();
+  };
+  worker.onerror = (event: ErrorEvent) => {
+    console.error('File watcher stopped unexpectedly:', event.message);
+  };
   const init: WatcherWorkerMessage = { type: 'init', dbPath, folders, options };
   worker.postMessage(init);
 

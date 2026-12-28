@@ -11,7 +11,7 @@ import {
   indexFile,
   isScanning,
   performScan,
-  removeIndexedFile,
+  removeIndexedTree,
   removeStaleEntries,
   scanAndIndex,
   scanDirectory,
@@ -357,20 +357,20 @@ describe('removeStaleEntries', () => {
   });
 });
 
-describe('removeIndexedFile', () => {
+describe('removeIndexedTree', () => {
   it('removes the record for the given path', async () => {
     const path = join(tmpDir, 'remove-indexed.txt');
     await writeFile(path, 'content');
     await indexFile(db, path);
     expect(findFile(path)).not.toBeNull();
 
-    await removeIndexedFile(db, path);
+    removeIndexedTree(db, path);
     expect(findFile(path)).toBeNull();
   });
 
   it('is a no-op when no record exists for the path', async () => {
     const path = join(tmpDir, 'remove-indexed-missing.txt');
-    await removeIndexedFile(db, path);
+    removeIndexedTree(db, path);
     expect(findFile(path)).toBeNull();
   });
 });
